@@ -386,14 +386,16 @@ void sh4der_mpeg2_pvr_draw_tr(const sh4der_mpeg2_pvr_t *p,
                             SH4DER_MPEG2_ATLAS_COLS, inv_atlas, x0, y0, scale, z, true);
         z += HACC_ALU_LAYER_Z_STEP;
 
-        /* 3. Negative coded 8x8 residuals via HACC 2-quad INV -> ADD -> INV */
+        /* 3. Negative coded 8x8 residuals via HACC 2-quad INV -> ADD -> INV (viewport-scoped) */
         if (frame->neg_blk_count > 0u) {
-            hacc_math_inv_r0(&p->alu, x1, y1, z);
+            hacc_sq_rect(&p->alu.hdr_col_inv_r0, x0, y0, x1, y1, z,
+                         0.0f, 0.0f, 1.0f, 1.0f, HACC_COL_WHITE, HACC_COL_WHITE);
             z += HACC_ALU_LAYER_Z_STEP;
             pvr_draw_atlas_blks(&p->hdr_neg_tr, frame->neg_blks, frame->neg_blk_count,
                                 SH4DER_MPEG2_ATLAS_COLS, inv_atlas, x0, y0, scale, z, true);
             z += HACC_ALU_LAYER_Z_STEP;
-            hacc_math_inv_r0(&p->alu, x1, y1, z);
+            hacc_sq_rect(&p->alu.hdr_col_inv_r0, x0, y0, x1, y1, z,
+                         0.0f, 0.0f, 1.0f, 1.0f, HACC_COL_WHITE, HACC_COL_WHITE);
             z += HACC_ALU_LAYER_Z_STEP;
         }
     }

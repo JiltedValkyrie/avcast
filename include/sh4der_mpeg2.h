@@ -67,6 +67,11 @@ extern "C" {
 
 #define SH4DER_MPEG2_BS_BUF_BYTES   262144u
 
+#define SH4DER_MPEG2_Q_HIGH         0u /* Full precision I/P/B decode */
+#define SH4DER_MPEG2_Q_MED          1u /* B-frames: skip chroma IDCT, HACC res thresh 8 */
+#define SH4DER_MPEG2_Q_FAST         2u /* B-frames: DC-only SW / HACC pos-only thresh 16 */
+#define SH4DER_MPEG2_Q_SKIP_B       3u /* Skip B-frames cleanly (I/P intact) */
+
 #define SH4DER_MPEG2_PLAYLIST_MAX   32u
 #define SH4DER_MPEG2_PATH_MAX       128u
 #define SH4DER_MPEG2_TITLE_MAX      64u
@@ -215,6 +220,7 @@ typedef struct sh4der_mpeg2_dec {
     uint8_t pending_ref_slot;
     uint8_t pending_ref_type;
     uint8_t flushed_eof;
+    uint8_t b_quality;
     uint8_t ref_gen[2];
     int     quant_scale;
     int     dc_pred[3];
@@ -326,6 +332,9 @@ void sh4der_mpeg2_playlist_init_default(sh4der_mpeg2_playlist_t *pl);
 uint32_t sh4der_mpeg2_playlist_parse_buffer(sh4der_mpeg2_playlist_t *pl,
                                             const char *text,
                                             const char *base_dir);
+
+/** \brief Set dynamic B-frame quality level (SH4DER_MPEG2_Q_HIGH..SKIP_B). */
+void sh4der_mpeg2_set_b_quality(sh4der_mpeg2_dec_t *dec, uint8_t level);
 
 /** \brief Load playlist manifest from disk. Returns 0 on success, -1 if missing. */
 int sh4der_mpeg2_playlist_load_file(sh4der_mpeg2_playlist_t *pl,

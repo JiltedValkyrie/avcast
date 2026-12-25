@@ -115,10 +115,21 @@ static uint8_t          g_wav_cache[WAV_CACHE_BYTES] __attribute__((aligned(32))
 static size_t           g_wav_cache_pos;
 static size_t           g_wav_cache_len;
 static uint32_t         g_wav_bytes_left;
+static uint64_t         g_wav_played_bytes;
+static uint32_t         g_vid_frame_base;
+static uint64_t         g_vid_time_base_us;
+static int              g_pvr_in_flight;
 static int              g_audio_active;
 static int              g_volume = 220;
 static sh4der_fault_crumbs_t g_fault_crumbs;
 static int              g_boot_row = 0;
+
+static inline void pvr_sync_if_busy(void) {
+    if (g_pvr_in_flight) {
+        sh4der_pvrx_wait_idle();
+        g_pvr_in_flight = 0;
+    }
+}
 
 /* Pre-PVR direct framebuffer boot console (visible even if pvr_init hangs). */
 static void boot_vram_clear(uint16_t rgb565) {
@@ -404,8 +415,20 @@ static void *wav_stream_cb(snd_stream_hnd_t hnd, int req, int *done) {
     if (got >= 4u && g_wav_ch == 2u) {
         dcv_audio_process_i16(&g_audio_dsp, (int16_t *)(void *)g_wav_buf, got >> 2);
     }
+    g_wav_played_bytes += (uint64_t)got;
     *done = (int)got;
     return (got > 0u) ? (void *)g_wav_buf : NULL;
+}
+
+static uint64_t get_audio_clock_us(void) {
+    if (!g_audio_active || g_wav_rate == 0u || g_wav_ch == 0u) {
+        return timer_us_gettime64() - g_vid_time_base_us;
+    }
+    {
+        const uint64_t frames = g_wav_played_bytes / (uint64_t)(g_wav_ch * 2u);
+        const uint64_t us = (frames * 1000000ull) / (uint64_t)g_wav_rate;
+        return (us > 90000ull) ? (us - 90000ull) : 0ull;
+    }
 }
 
 static void audio_close(void) {
@@ -421,6 +444,7 @@ static void audio_close(void) {
     g_wav_cache_pos = 0u;
     g_wav_cache_len = 0u;
     g_wav_bytes_left = 0u;
+    g_wav_played_bytes = 0u;
     g_audio_active = 0;
 }
 
@@ -479,6 +503,7 @@ static void audio_open_wav(const char *path, al_output_mode_t audio_mode) {
     g_wav_cache_pos = 0u;
     g_wav_cache_len = 0u;
     g_wav_bytes_left = g_wav_data_size;
+    g_wav_played_bytes = 0u;
     dcv_audio_init(&g_audio_dsp, g_wav_rate, audio_mode);
     g_snd_hnd = snd_stream_alloc(wav_stream_cb, SND_STREAM_BUFFER_MAX / 4);
     if (g_snd_hnd != SND_STREAM_INVALID) {
@@ -504,6 +529,7 @@ static void audio_seek_ratio(float ratio) {
     g_wav_cache_pos = 0u;
     g_wav_cache_len = 0u;
     g_wav_bytes_left = (off < g_wav_data_size) ? (g_wav_data_size - off) : 0u;
+    g_wav_played_bytes = (uint64_t)off;
     dcv_audio_reset(&g_audio_dsp);
 }
 
@@ -533,6 +559,7 @@ static int open_playlist_entry(uint32_t idx, sh4der_mpeg2_mode_t mode,
         return -1;
     }
     if (g_pvr.initialized && (g_pvr.video_w != g_frame.width || g_pvr.video_h != g_frame.height)) {
+        pvr_sync_if_busy();
         sh4der_mpeg2_pvr_free(&g_pvr);
     }
     if (!g_pvr.initialized && sh4der_mpeg2_pvr_init(&g_pvr, g_frame.width, g_frame.height) != 0) {
@@ -543,8 +570,11 @@ static int open_playlist_entry(uint32_t idx, sh4der_mpeg2_mode_t mode,
         *has_frame = 0;
         return -1;
     }
+    pvr_sync_if_busy();
     sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
     audio_open_wav(e->wav_path, audio_mode);
+    g_vid_frame_base = g_dec.display_index;
+    g_vid_time_base_us = timer_us_gettime64();
     *has_frame = 1;
     printf("dcv: open_entry ok idx=%lu %lux%lu fps=%lu\n",
            (unsigned long)idx, (unsigned long)g_frame.width,
@@ -561,6 +591,15 @@ static void seek_delta_pct(float delta_ratio) {
     new_ratio = shz_clampf(cur_ratio + delta_ratio, 0.0f, 0.99f);
     sh4der_mpeg2_seek_byte(&g_dec, (uint64_t)(new_ratio * (float)g_dec.file_size));
     audio_seek_ratio(new_ratio);
+    {
+        const sh4der_mpeg2_entry_t *e = (g_pl.count > 0u) ? &g_pl.items[0] : NULL;
+        const float fps = (g_dec.fps > 1.0f) ? g_dec.fps : 25.0f;
+        const uint32_t dur_s = e ? e->duration_sec : 213u;
+        const uint32_t seek_frames = (uint32_t)(new_ratio * (float)dur_s * fps);
+        g_dec.display_index = seek_frames;
+        g_vid_frame_base = seek_frames;
+        g_vid_time_base_us = timer_us_gettime64();
+    }
 }
 
 /* ======================================================================== */
@@ -577,6 +616,7 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
                            int captured, sh4der_mpeg2_mode_t mode,
                            al_output_mode_t audio_mode, sh4der_mpeg2_loop_t loop_mode,
                            int paused, int has_frame, float disp_fps, float avg_dec_ms,
+                           uint8_t cur_q,
                            const float mode_fps[SH4DER_MPEG2_MODE_COUNT]) {
     static const float tb_x0[TB_COUNT] = { 22, 76, 142, 202, 258, 314, 364, 416, 486 };
     static const float tb_x1[TB_COUNT] = { 70, 136, 196, 252, 308, 358, 408, 480, 618 };
@@ -591,6 +631,7 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
     char buf[96];
     uint32_t i;
 
+    pvr_sync_if_busy();
     sh4der_pvrx_scene_begin();
 
     /* Opaque layer: glossy 2000s backdrop + live video viewport */
@@ -616,9 +657,10 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
     draw_glass_panel(14.0f, 10.0f, 626.0f, 48.0f, 10.0f, 0xba123486u, 0xc894ceffu, 1);
     draw_icon(IC_LOGO, 38.0f, 29.0f, 28.0f, 10.5f, HACC_COL_WHITE);
     draw_saira(60.0f, 20.0f, 11.0f, 1.0f, HACC_COL_WHITE, "Dreamcast Video Player");
-    snprintf(buf, sizeof(buf), "%d fps (%dms) | %s",
-             (int)(disp_fps + 0.5f), (int)(avg_dec_ms + 0.5f), mode_name(mode));
-    draw_saira(612.0f - saira_measure(buf, 0.72f), 22.0f, 11.0f, 0.72f, 0xffe0f0ffu, buf);
+    snprintf(buf, sizeof(buf), "%d fps (Q%u %dms) | %s",
+             (int)(disp_fps + 0.5f), (unsigned)cur_q,
+             (int)(avg_dec_ms + 0.5f), mode_name(mode));
+    draw_saira(612.0f - saira_measure(buf, 0.70f), 22.0f, 11.0f, 0.70f, 0xffe0f0ffu, buf);
 
     /* Video border */
     draw_rect(17.0f, 59.0f, 391.0f, 60.0f, 10.2f, 0xdcaad8ffu);
@@ -741,7 +783,7 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
 
     pvr_list_finish();
     sh4der_pvrx_scene_finish();
-    sh4der_pvrx_wait_idle();
+    g_pvr_in_flight = 1;
 }
 
 static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
@@ -751,6 +793,7 @@ static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
     const uint32_t cur_s = (uint32_t)(ratio * (float)e->duration_sec);
     char buf[112];
 
+    pvr_sync_if_busy();
     sh4der_pvrx_scene_begin();
 
     pvr_list_begin(PVR_LIST_OP_POLY);
@@ -803,7 +846,7 @@ static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
 
     pvr_list_finish();
     sh4der_pvrx_scene_finish();
-    sh4der_pvrx_wait_idle();
+    g_pvr_in_flight = 1;
 }
 
 #ifdef DCV_FLYCAST_TEST
@@ -932,6 +975,9 @@ int main(void) {
     float disp_fps = 25.0f;
     float avg_dec_ms = 0.0f;
     float mode_fps[SH4DER_MPEG2_MODE_COUNT] = { 0.0f, 0.0f, 0.0f };
+    int auto_quality = 1;
+    uint8_t cur_q = SH4DER_MPEG2_Q_HIGH;
+    int good_frames = 0;
 
 
     /* KOS already selected the cable and initialised the RGB565 display. */
@@ -1123,32 +1169,63 @@ int main(void) {
             }
         }
 
-        /* Decode next frame */
+        /* Decode next frame overlapped with Holly's previous frame render, synced to audio clock. */
         sh4der_fault_stage(&g_fault_crumbs, "decode");
         now = timer_us_gettime64();
-        if (has_frame && !paused && now >= next_frame_us) {
-            bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
-            int rc = sh4der_mpeg2_decode_next(&g_dec, gpu_b, &g_frame);
+        if (has_frame && !paused) {
             const float fps = (g_dec.fps > 1.0f) ? g_dec.fps : 25.0f;
-            uint32_t period = (uint32_t)(1000000.0f * shz_invf_fsrra(fps));
+            const uint32_t period = (uint32_t)(1000000.0f * shz_invf_fsrra(fps));
+            const uint64_t clock_us = get_audio_clock_us();
+            const uint64_t video_us = (uint64_t)g_dec.display_index * (uint64_t)period;
+            const int32_t lag_ms = (int32_t)(((int64_t)clock_us - (int64_t)video_us) / 1000);
+
             if (g_audio_active) snd_stream_poll(g_snd_hnd);
-            if (rc > 0) {
-                sh4der_fault_stage(&g_fault_crumbs, "upload");
-                sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
-                avg_dec_ms = avg_dec_ms * 0.85f + ((float)g_frame.decode_us * 0.001f) * 0.15f;
-                next_frame_us += period;
-                if (now > next_frame_us + (uint64_t)period * 2u) {
-                    next_frame_us = now;
+
+            if (auto_quality) {
+                if (lag_ms > 180) {
+                    cur_q = SH4DER_MPEG2_Q_SKIP_B;
+                    good_frames = 0;
+                } else if (lag_ms > 100) {
+                    cur_q = SH4DER_MPEG2_Q_FAST;
+                    good_frames = 0;
+                } else if (lag_ms > 45) {
+                    cur_q = SH4DER_MPEG2_Q_MED;
+                    good_frames = 0;
+                } else if (lag_ms < 25) {
+                    good_frames++;
+                    if (good_frames >= 12 && cur_q > SH4DER_MPEG2_Q_HIGH) {
+                        cur_q--;
+                        good_frames = 0;
+                    }
                 }
-                fps_frames++;
-            } else if (loop_mode == SH4DER_MPEG2_LOOP_ONE) {
-                open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
-            } else if (loop_mode == SH4DER_MPEG2_LOOP_ALL) {
-                cur_idx = (cur_idx + 1u) % g_pl.count;
-                sel_idx = cur_idx;
-                open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
             } else {
-                paused = 1;
+                cur_q = SH4DER_MPEG2_Q_HIGH;
+            }
+            sh4der_mpeg2_set_b_quality(&g_dec, cur_q);
+
+            if (clock_us + 8000ull >= video_us || now >= next_frame_us) {
+                bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
+                int rc = sh4der_mpeg2_decode_next(&g_dec, gpu_b, &g_frame);
+                if (g_audio_active) snd_stream_poll(g_snd_hnd);
+                if (rc > 0) {
+                    sh4der_fault_stage(&g_fault_crumbs, "upload");
+                    pvr_sync_if_busy();
+                    sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
+                    avg_dec_ms = avg_dec_ms * 0.85f + ((float)g_frame.decode_us * 0.001f) * 0.15f;
+                    next_frame_us += period;
+                    if (now > next_frame_us + (uint64_t)period * 2u) {
+                        next_frame_us = now;
+                    }
+                    fps_frames++;
+                } else if (loop_mode == SH4DER_MPEG2_LOOP_ONE) {
+                    open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+                } else if (loop_mode == SH4DER_MPEG2_LOOP_ALL) {
+                    cur_idx = (cur_idx + 1u) % g_pl.count;
+                    sel_idx = cur_idx;
+                    open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+                } else {
+                    paused = 1;
+                }
             }
         }
 
@@ -1161,12 +1238,14 @@ int main(void) {
             last_fps_us = now;
         }
 
+        if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
+
         sh4der_fault_stage(&g_fault_crumbs, "render");
         if (fullscreen && has_frame) {
             render_fullscreen(cur_idx, mode, audio_mode, show_hud, disp_fps);
         } else {
             render_main_ui(cur_idx, sel_idx, row, col, captured, mode, audio_mode,
-                           loop_mode, paused, has_frame, disp_fps, avg_dec_ms, mode_fps);
+                           loop_mode, paused, has_frame, disp_fps, avg_dec_ms, cur_q, mode_fps);
         }
 
         loop_frames++;
@@ -1204,6 +1283,7 @@ int main(void) {
     }
 
 cleanup:
+    pvr_sync_if_busy();
     if (playback_ready) {
         audio_close();
         snd_stream_shutdown();

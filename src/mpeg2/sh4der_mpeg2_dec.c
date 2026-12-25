@@ -496,7 +496,9 @@ static int decode_motion_vec(sh4der_mpeg2_dec_t *dec, int s, int t, int *mv_out)
     return 0;
 }
 
-static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t out[64]) {
+static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
+                           int skip_mode, int16_t out[64]) {
+    /* skip_mode: 0=full, 1=DC-only (skip AC IDCT), 2=parse-only (zero out) */
     int16_t qf[64] __attribute__((aligned(8)));
     const uint8_t *scan = m2_scan[dec->alternate_scan ? 1 : 0];
     const uint8_t *qmat = is_intra ? dec->intra_quant : dec->non_intra_quant;
@@ -523,7 +525,7 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
             break;
         }
         idx += run;
-        if (idx < 64) {
+        if (idx < 64 && skip_mode == 0) {
             const int pos = scan[idx];
             const int sgn = (level > 0) ? 1 : -1;
             const uint32_t mag = (uint32_t)((level > 0) ? level : -level);
@@ -539,8 +541,13 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
         idx++;
     }
 
-    /* Fast path for DC-only intra blocks (skip mismatch loop & 8x8 IDCT). */
-    if (is_intra && ac_nz == 0) {
+    if (skip_mode == 2) {
+        ksma_zero_bytes(out, 64u * sizeof(int16_t));
+        return 0;
+    }
+
+    /* Fast path for DC-only intra blocks or Q_FAST non-intra B-frame blocks. */
+    if ((is_intra && ac_nz == 0) || skip_mode == 1) {
         const int16_t dc = (int16_t)ksma_clamp_i32((qf[0] + 4) >> 3, -256, 255);
         for (i = 0; i < 64; i++) {
             out[i] = dc;
@@ -566,11 +573,69 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
 /* Hybrid GPU B-frame residual atlas packing                                */
 /* ======================================================================== */
 
+static void pack_gpu_residual_luma_8x8(sh4der_mpeg2_dec_t *dec,
+                                       uint32_t dst_x, uint32_t dst_y,
+                                       const int16_t dy[64],
+                                       int32_t thresh, bool allow_neg) {
+    int32_t max_pos = 0;
+    int32_t max_neg = 0;
+    uint32_t i;
+
+    for (i = 0u; i < 64u; i++) {
+        const int32_t v = dy[i];
+        if (v > max_pos) max_pos = v;
+        else if (-v > max_neg) max_neg = -v;
+    }
+
+    if (max_pos > thresh && dec->pos_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
+        const uint8_t sh = ksma_block_exp_shift(max_pos);
+        const uint32_t idx = dec->pos_blk_count++;
+        const uint32_t bx = (idx % SH4DER_MPEG2_ATLAS_COLS) * 8u;
+        const uint32_t by = (idx / SH4DER_MPEG2_ATLAS_COLS) * 8u;
+        uint32_t y, x;
+        for (y = 0u; y < 8u; y++) {
+            uint16_t *row = dec->pos_atlas_565 + (by + y) * SH4DER_MPEG2_ATLAS_W + bx;
+            for (x = 0u; x < 8u; x++) {
+                const int32_t s = dy[y * 8u + x];
+                const uint32_t v = (s > 0) ? (uint32_t)ksma_clamp_u8(s << sh) : 0u;
+                row[x] = ksma_rgb565_pack(v, v, v);
+            }
+        }
+        dec->pos_blks[idx].dst_x = (uint16_t)dst_x;
+        dec->pos_blks[idx].dst_y = (uint16_t)dst_y;
+        dec->pos_blks[idx].atlas_idx = (uint16_t)idx;
+        dec->pos_blks[idx].exp_shift = sh;
+        dec->pos_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_POS;
+    }
+
+    if (allow_neg && max_neg > thresh && dec->neg_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
+        const uint8_t sh = ksma_block_exp_shift(max_neg);
+        const uint32_t idx = dec->neg_blk_count++;
+        const uint32_t bx = (idx % SH4DER_MPEG2_ATLAS_COLS) * 8u;
+        const uint32_t by = (idx / SH4DER_MPEG2_ATLAS_COLS) * 8u;
+        uint32_t y, x;
+        for (y = 0u; y < 8u; y++) {
+            uint16_t *row = dec->neg_atlas_565 + (by + y) * SH4DER_MPEG2_ATLAS_W + bx;
+            for (x = 0u; x < 8u; x++) {
+                const int32_t s = dy[y * 8u + x];
+                const uint32_t v = (s < 0) ? (uint32_t)ksma_clamp_u8((-s) << sh) : 0u;
+                row[x] = ksma_rgb565_pack(v, v, v);
+            }
+        }
+        dec->neg_blks[idx].dst_x = (uint16_t)dst_x;
+        dec->neg_blks[idx].dst_y = (uint16_t)dst_y;
+        dec->neg_blks[idx].atlas_idx = (uint16_t)idx;
+        dec->neg_blks[idx].exp_shift = sh;
+        dec->neg_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_NEG;
+    }
+}
+
 static void pack_gpu_residual_8x8(sh4der_mpeg2_dec_t *dec,
                                   uint32_t dst_x, uint32_t dst_y,
                                   const int16_t dr_i[64],
                                   const int16_t dg_i[64],
-                                  const int16_t db_i[64]) {
+                                  const int16_t db_i[64],
+                                  int32_t thresh, bool allow_neg) {
     int32_t max_pos = 0;
     int32_t max_neg = 0;
     uint32_t i;
@@ -584,7 +649,7 @@ static void pack_gpu_residual_8x8(sh4der_mpeg2_dec_t *dec,
         if (-db_i[i] > max_neg) max_neg = -db_i[i];
     }
 
-    if (max_pos > 0 && dec->pos_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
+    if (max_pos > thresh && dec->pos_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
         const uint8_t sh = ksma_block_exp_shift(max_pos);
         const uint32_t idx = dec->pos_blk_count++;
         uint8_t pr[64], pg[64], pb[64];
@@ -603,7 +668,7 @@ static void pack_gpu_residual_8x8(sh4der_mpeg2_dec_t *dec,
         dec->pos_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_POS;
     }
 
-    if (max_neg > 0 && dec->neg_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
+    if (allow_neg && max_neg > thresh && dec->neg_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
         const uint8_t sh = ksma_block_exp_shift(max_neg);
         const uint32_t idx = dec->neg_blk_count++;
         uint8_t nr[64], ng[64], nb[64];
@@ -906,17 +971,27 @@ static void emit_mb_gpu_b(sh4der_mpeg2_dec_t *dec, uint32_t mb_x, uint32_t mb_y,
     if (cbp == 0) {
         return;
     }
+    const int32_t res_thresh = (dec->b_quality == SH4DER_MPEG2_Q_MED) ? 8 :
+                               (dec->b_quality >= SH4DER_MPEG2_Q_FAST) ? 16 : 0;
+    const bool allow_neg = (dec->b_quality < SH4DER_MPEG2_Q_FAST);
     for (yb = 0u; yb < 4u; yb++) {
         const bool coded_y = (cbp & (1 << (5 - (int)yb))) != 0;
         const bool coded_u = (cbp & M2_CBP_U) != 0;
         const bool coded_v = (cbp & M2_CBP_V) != 0;
-        int16_t dr[64], dg[64], db[64];
 
         if (!coded_y && !coded_u && !coded_v) continue;
-        ksma_yuv420_res_to_rgb_i16_8x8(blocks[yb], blocks[4], blocks[5], yb,
-                                        coded_y, coded_u, coded_v, dr, dg, db);
-        pack_gpu_residual_8x8(dec, mb_x * 16u + (yb & 1u) * 8u,
-                              mb_y * 16u + (yb >> 1) * 8u, dr, dg, db);
+        if (!coded_u && !coded_v) {
+            pack_gpu_residual_luma_8x8(dec, mb_x * 16u + (yb & 1u) * 8u,
+                                       mb_y * 16u + (yb >> 1) * 8u,
+                                       blocks[yb], res_thresh, allow_neg);
+        } else {
+            int16_t dr[64], dg[64], db[64];
+            ksma_yuv420_res_to_rgb_i16_8x8(blocks[yb], blocks[4], blocks[5], yb,
+                                            coded_y, coded_u, coded_v, dr, dg, db);
+            pack_gpu_residual_8x8(dec, mb_x * 16u + (yb & 1u) * 8u,
+                                  mb_y * 16u + (yb >> 1) * 8u,
+                                  dr, dg, db, res_thresh, allow_neg);
+        }
     }
 }
 
@@ -1026,7 +1101,15 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
 
         for (b = 0; b < 6; b++) {
             if (cbp & (1 << (5 - b))) {
-                decode_block(dec, b, is_intra ? 1 : 0, blocks[b]);
+                int skip_mode = 0;
+                if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B && !is_intra) {
+                    if (b >= 4 && dec->b_quality >= SH4DER_MPEG2_Q_MED) skip_mode = 2;
+                    else if (dec->b_quality >= SH4DER_MPEG2_Q_FAST) skip_mode = 1;
+                }
+                decode_block_ex(dec, b, is_intra ? 1 : 0, skip_mode, blocks[b]);
+                if (skip_mode == 2) {
+                    cbp &= ~(1 << (5 - b));
+                }
             }
         }
 
@@ -1309,6 +1392,11 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
         }
 
         parse_picture_header(dec);
+        if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B &&
+            dec->b_quality >= SH4DER_MPEG2_Q_SKIP_B) {
+            dec->display_index++;
+            continue;
+        }
         int slice_code = bs_next_start_code(dec);
         while (slice_code == M2_SC_EXT || slice_code == M2_SC_USER) {
             if (slice_code == M2_SC_EXT) {
@@ -1529,6 +1617,13 @@ void sh4der_mpeg2_hacc_bframe_ref_rgb(const sh4der_mpeg2_dec_t *dec,
 /* ======================================================================== */
 /* Playlist Manifest Parser                                                 */
 /* ======================================================================== */
+
+void sh4der_mpeg2_set_b_quality(sh4der_mpeg2_dec_t *dec, uint8_t level) {
+    if (!dec) {
+        return;
+    }
+    dec->b_quality = (level > SH4DER_MPEG2_Q_SKIP_B) ? SH4DER_MPEG2_Q_SKIP_B : level;
+}
 
 void sh4der_mpeg2_playlist_init_default(sh4der_mpeg2_playlist_t *pl) {
     sh4der_mpeg2_entry_t *e;
