@@ -10,3 +10,4 @@ __pycache__/
 assets/videos/*.m2v
 assets/videos/*.wav
 assets/videos/*.yuv
+assets/

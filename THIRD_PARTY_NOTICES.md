@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`dc-videocodec` calls the following external libraries without copying their
+`AVCast` calls the following external libraries without copying their
 source files into this repository:
 
 - **KallistiOS (KOS)** — Dreamcast homebrew OS and hardware drivers.

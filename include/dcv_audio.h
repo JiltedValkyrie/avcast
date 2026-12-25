@@ -1,5 +1,5 @@
 /*
-   dc-videocodec: Audio Lab 3-Mode Spatial Output (Stereo / PLII / Binaural HP)
+   AVCast: Audio Lab 3-Mode Spatial Output (Stereo / PLII / Binaural HP)
 
    dcv_audio.h
    Copyright (c) 2026 Jilted Valkyrie

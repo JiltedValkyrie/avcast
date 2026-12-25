@@ -65,7 +65,7 @@ extern "C" {
 #define SH4DER_MPEG2_INTRA_COLS     32u
 #define SH4DER_MPEG2_INTRA_MAX_BLKS 1024u
 
-#define SH4DER_MPEG2_BS_BUF_BYTES   262144u
+#define SH4DER_MPEG2_BS_BUF_BYTES   131072u
 
 #define SH4DER_MPEG2_Q_HIGH         0u /* Full precision I/P/B decode */
 #define SH4DER_MPEG2_Q_MED          1u /* B-frames: skip chroma IDCT, HACC res thresh 8 */
@@ -75,6 +75,41 @@ extern "C" {
 #define SH4DER_MPEG2_PLAYLIST_MAX   32u
 #define SH4DER_MPEG2_PATH_MAX       128u
 #define SH4DER_MPEG2_TITLE_MAX      64u
+
+/* ========================================================================
+   Optional RAM-Budgeted Look-Ahead Ring Buffer (Tuning Guide)
+   ------------------------------------------------------------------------
+   The look-ahead buffer is STRICTLY OPTIONAL. Callers that want zero extra
+   RAM usage or zero pre-roll latency can skip sh4der_mpeg2_ring_init() and
+   keep calling sh4der_mpeg2_decode_next() directly frame-by-frame.
+
+   Why RAM-budgeted instead of seconds-based?
+   Not all videos have the same memory cost per frame:
+     - 320x240 YUV420:  112.5 KB / frame  (5.6 MB ~= 50 frames / 2.0s @ 25fps)
+     - 352x288 YUV420:  148.5 KB / frame  (5.6 MB ~= 38 frames / 1.5s @ 25fps)
+     - 640x480 YUV420:  450.0 KB / frame  (5.6 MB ~= 12 frames / 0.5s @ 25fps)
+   Hybrid HACC GPU B-frames store only used MBs + used residual atlas rows,
+   sharing ref-counted I/P snapshots across the GOP for even more headroom.
+
+   Recommended RAM budgets (cfg.ram_budget_bytes):
+     - 0 B          : Disabled / direct 1-frame decode (lowest RAM).
+     - 1.5 - 2.5 MB : Embedded cutscenes inside a memory-tight DC game.
+     - 5.0 - 8.0 MB : Dedicated video player on stock 16 MB Dreamcast
+                      (or pass sh4der_mpeg2_ring_query_ram_budget(3MB, 8MB)).
+     - > 8.0 MB     : Auto-scales on 32 MB modded Dreamcasts when max_budget=0.
+
+   Fine-tuning knobs:
+     - preroll_pct      (35 - 60): % of ring to fill on Play/Seek before audio
+                        starts. Lower = faster start, higher = safer cushion.
+     - decode_budget_us (10000 - 16000): max CPU time per loop tick spent
+                        decoding ahead while Holly renders the previous frame.
+   ======================================================================== */
+#define SH4DER_MPEG2_RING_MAX_SLOTS           256u
+#define SH4DER_MPEG2_RING_MAX_ALLOCS          512u
+#define SH4DER_MPEG2_RING_DEFAULT_RESERVE     (3u * 1024u * 1024u)
+#define SH4DER_MPEG2_RING_DEFAULT_HOST_BUDGET (6u * 1024u * 1024u)
+#define SH4DER_MPEG2_RING_DEFAULT_PREROLL_PCT 45u
+#define SH4DER_MPEG2_RING_DEFAULT_AHEAD_US    14000u
 /** @} */
 
 /** \name Macroblock flag bits
@@ -150,11 +185,23 @@ typedef struct sh4der_mpeg2_frame {
     uint8_t  pad[3];
     uint32_t frame_index;
     uint32_t decode_us;
+    uint32_t ref_uid;
+    uint32_t fwd_ref_uid;
+    uint32_t bwd_ref_uid;
+    uint64_t stream_byte_off;
 
     /* Valid when !is_gpu_bframe (I/P frames or SH-4 B-frame mode). */
     const uint8_t *y;
     const uint8_t *cb;
     const uint8_t *cr;
+
+    /* Optional buffered reference plane pointers (valid for queued GPU B-frames). */
+    const uint8_t *fwd_y;
+    const uint8_t *fwd_cb;
+    const uint8_t *fwd_cr;
+    const uint8_t *bwd_y;
+    const uint8_t *bwd_cb;
+    const uint8_t *bwd_cr;
 
     /* Valid when is_gpu_bframe (hybrid GPU B-frame mode). */
     uint32_t mb_count;
@@ -222,6 +269,8 @@ typedef struct sh4der_mpeg2_dec {
     uint8_t flushed_eof;
     uint8_t b_quality;
     uint8_t ref_gen[2];
+    uint32_t ref_uid[2];
+    uint32_t next_ref_uid;
     int     quant_scale;
     int     dc_pred[3];
     int     pmv[2][2][2];
@@ -340,10 +389,134 @@ void sh4der_mpeg2_set_b_quality(sh4der_mpeg2_dec_t *dec, uint8_t level);
 int sh4der_mpeg2_playlist_load_file(sh4der_mpeg2_playlist_t *pl,
                                     const char *manifest_path);
 
+/* ------------------------------------------------------------------------ */
+/* Optional RAM-budgeted look-ahead ring buffer API (host + Dreamcast)      */
+/* ------------------------------------------------------------------------ */
+
+/** \brief Configuration for the optional look-ahead frame ring buffer. */
+typedef struct sh4der_mpeg2_ring_cfg {
+    size_t   ram_budget_bytes; /**< 0 = disabled (zero extra RAM). */
+    uint32_t max_frames;       /**< 0 = auto (limited only by RAM budget & MAX_SLOTS). */
+    uint32_t preroll_pct;      /**< Target fill % on Play/Seek (recommended 35..60). */
+    uint32_t decode_budget_us; /**< Max look-ahead decode time per tick (e.g. 14000). */
+} sh4der_mpeg2_ring_cfg_t;
+
+typedef struct sh4der_mpeg2_ring_alloc {
+    size_t   off;
+    size_t   len;
+    uint32_t ref_uid;
+    uint16_t refcount;
+    uint16_t pad;
+} sh4der_mpeg2_ring_alloc_t;
+
+typedef struct sh4der_mpeg2_ring_slot {
+    sh4der_mpeg2_frame_t frame;
+    int32_t              payload_alloc;
+    int32_t              fwd_alloc;
+    int32_t              bwd_alloc;
+    uint8_t              in_use;
+    uint8_t              pad[3];
+} sh4der_mpeg2_ring_slot_t;
+
+/** \brief Single-arena RAM-budgeted decoded frame ring buffer. */
+typedef struct sh4der_mpeg2_ring {
+    uint8_t                  *arena;
+    size_t                    arena_bytes;
+    size_t                    arena_head;
+    size_t                    arena_tail;
+
+    sh4der_mpeg2_ring_alloc_t allocs[SH4DER_MPEG2_RING_MAX_ALLOCS];
+    uint32_t                  alloc_head;
+    uint32_t                  alloc_tail;
+    uint32_t                  alloc_count;
+
+    sh4der_mpeg2_ring_slot_t  slots[SH4DER_MPEG2_RING_MAX_SLOTS];
+    uint16_t                  queue[SH4DER_MPEG2_RING_MAX_SLOTS];
+    uint32_t                  q_head;
+    uint32_t                  q_tail;
+    uint32_t                  q_count;
+
+    int32_t                   cached_ref_alloc[2];
+    uint32_t                  cached_ref_uid[2];
+
+    uint32_t                  coded_w;
+    uint32_t                  coded_h;
+    size_t                    y_bytes;
+    size_t                    c_bytes;
+    size_t                    yuv_bytes;
+
+    uint32_t                  max_frames;
+    uint32_t                  preroll_pct;
+    uint32_t                  decode_budget_us;
+    uint64_t                  tail_byte_off;
+
+    uint8_t                   enabled;
+    uint8_t                   eof;
+    uint8_t                   allocated;
+    uint8_t                   pad;
+} sh4der_mpeg2_ring_t;
+
+/** \brief Query available RAM for the ring buffer after reserving reserve_bytes.
+    If max_budget_bytes > 0, clamps the result to max_budget_bytes. */
+size_t sh4der_mpeg2_ring_query_ram_budget(size_t reserve_bytes, size_t max_budget_bytes);
+
+/** \brief Initialize optional ring buffer. Passing NULL or ram_budget_bytes==0
+    cleanly disables buffering and returns 0. */
+int sh4der_mpeg2_ring_init(sh4der_mpeg2_ring_t *r, const sh4der_mpeg2_ring_cfg_t *cfg);
+
+/** \brief Free ring buffer arena and reset state. */
+void sh4der_mpeg2_ring_free(sh4der_mpeg2_ring_t *r);
+
+/** \brief Flush all queued frames in O(1) without freeing the arena. */
+void sh4der_mpeg2_ring_reset(sh4der_mpeg2_ring_t *r);
+
+/** \brief True if the ring has room for at least one worst-case frame + ref. */
+bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
+                                  const sh4der_mpeg2_dec_t *dec,
+                                  bool gpu_bframe_mode);
+
+/** \brief Decode one frame ahead into the ring. Returns 1 queued, 0 full/EOF, <0 error. */
+int sh4der_mpeg2_ring_decode_one(sh4der_mpeg2_ring_t *r,
+                                 sh4der_mpeg2_dec_t *dec,
+                                 bool gpu_bframe_mode);
+
+/** \brief Decode ahead until fill_pct >= preroll_pct, full, EOF, or max_us elapsed. */
+uint32_t sh4der_mpeg2_ring_preroll(sh4der_mpeg2_ring_t *r,
+                                   sh4der_mpeg2_dec_t *dec,
+                                   bool gpu_bframe_mode,
+                                   uint32_t max_us);
+
+/** \brief Pop oldest queued frame. Call sh4der_mpeg2_ring_release() after upload/replace. */
+int sh4der_mpeg2_ring_pop(sh4der_mpeg2_ring_t *r,
+                          sh4der_mpeg2_frame_t *out_frame,
+                          int32_t *out_slot_handle);
+
+/** \brief Release a previously popped slot handle and reclaim contiguous arena space. */
+void sh4der_mpeg2_ring_release(sh4der_mpeg2_ring_t *r, int32_t slot_handle);
+
+/** \brief Return current ring fill percentage (0..100). */
+uint32_t sh4der_mpeg2_ring_fill_pct(const sh4der_mpeg2_ring_t *r);
+
+/** \brief Return number of decoded frames currently queued ahead. */
+uint32_t sh4der_mpeg2_ring_queued(const sh4der_mpeg2_ring_t *r);
+
 #ifdef _arch_dreamcast
 /* ------------------------------------------------------------------------ */
-/* Dreamcast PVR2 + HACC backend                                            */
+/* Dreamcast PVR2 + HACC backend (multi-slot VRAM streaming ring)           */
 /* ------------------------------------------------------------------------ */
+
+#define SH4DER_MPEG2_PVR_MAX_SLOTS  16u
+
+typedef struct sh4der_mpeg2_pvr_qitem {
+    uint8_t  vram_slot;
+    uint8_t  pic_type;
+    uint8_t  ref_slot;
+    uint8_t  pad;
+    uint32_t frame_index;
+    uint32_t decode_us;
+    uint32_t ref_uid;
+    uint64_t stream_byte_off;
+} sh4der_mpeg2_pvr_qitem_t;
 
 typedef struct sh4der_mpeg2_pvr {
     uint32_t       tex_w;
@@ -354,26 +527,39 @@ typedef struct sh4der_mpeg2_pvr {
     uint32_t       mb_w;
     uint32_t       mb_h;
 
-    pvr_ptr_t      ref_yuv[2];
-    pvr_ptr_t      b_yuv;
-    pvr_ptr_t      pos_atlas_vram;
-    pvr_ptr_t      neg_atlas_vram;
-    pvr_ptr_t      intra_atlas_vram;
+    /* Multi-slot VRAM YUV422 streaming pool (auto-sized from pvr_mem_available()). */
+    pvr_ptr_t      vram_tex[SH4DER_MPEG2_PVR_MAX_SLOTS];
+    pvr_poly_hdr_t hdr_vram_op[SH4DER_MPEG2_PVR_MAX_SLOTS];
+    pvr_poly_hdr_t hdr_vram_bidir_tr[SH4DER_MPEG2_PVR_MAX_SLOTS];
+    uint32_t       vram_slot_uid[SH4DER_MPEG2_PVR_MAX_SLOTS];
+    uint32_t       vram_cap;
+    uint8_t        vram_write_next;
+    uint8_t        disp_vram_slot;
+    uint8_t        prev_disp_vram_slot;
+    uint8_t        ref_vram_slot[2];
 
-    pvr_poly_hdr_t hdr_ref_op[2];
-    pvr_poly_hdr_t hdr_ref_bidir_tr[2];
-    pvr_poly_hdr_t hdr_b_yuv_op;
-    pvr_poly_hdr_t hdr_pos_tr;
-    pvr_poly_hdr_t hdr_neg_tr;
-    pvr_poly_hdr_t hdr_intra_op;
+    /* Double-buffered Hybrid HACC residual/intra atlases (TA/CORE overlap). */
+    pvr_ptr_t      pos_atlas_vram[2];
+    pvr_ptr_t      neg_atlas_vram[2];
+    pvr_ptr_t      intra_atlas_vram[2];
+    pvr_poly_hdr_t hdr_pos_tr[2];
+    pvr_poly_hdr_t hdr_neg_tr[2];
+    pvr_poly_hdr_t hdr_intra_op[2];
+    uint8_t        atlas_bank;
+
+    /* Zero-copy VRAM display queue for SH-4 YUV & I/P streaming. */
+    sh4der_mpeg2_pvr_qitem_t vq[SH4DER_MPEG2_PVR_MAX_SLOTS];
+    uint8_t        vq_head;
+    uint8_t        vq_tail;
+    uint8_t        vq_count;
+    uint8_t        slot_queued[SH4DER_MPEG2_PVR_MAX_SLOTS];
+
     pvr_poly_hdr_t hdr_post_acc2_load;
-
     hacc_alu_t     alu;
 
     /* 32-byte aligned YUV420 MB staging buffer for shz_sq_memcpy32() upload. */
     uint8_t       *mb_stage;
     size_t         mb_stage_bytes;
-    uint8_t        uploaded_gen[2];
 
     int            initialized;
 } sh4der_mpeg2_pvr_t;
@@ -383,6 +569,21 @@ int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t vide
 
 /** \brief Free all VRAM and RAM resources owned by the PVR backend. */
 void sh4der_mpeg2_pvr_free(sh4der_mpeg2_pvr_t *p);
+
+/** \brief Reset the VRAM display queue and ref residency tags (O(1)). */
+void sh4der_mpeg2_pvr_ring_reset(sh4der_mpeg2_pvr_t *p);
+
+/** \brief True if the VRAM streaming ring has room for another YUV frame. */
+bool sh4der_mpeg2_pvr_ring_has_space(const sh4der_mpeg2_pvr_t *p);
+
+/** \brief Stream a decoded YUV420 frame directly into a free VRAM slot and queue it. */
+int sh4der_mpeg2_pvr_ring_push_yuv(sh4der_mpeg2_pvr_t *p, const sh4der_mpeg2_frame_t *frame);
+
+/** \brief Zero-copy pop of the oldest VRAM-queued frame for immediate display. */
+int sh4der_mpeg2_pvr_ring_pop(sh4der_mpeg2_pvr_t *p, sh4der_mpeg2_frame_t *out_frame);
+
+/** \brief Number of decoded frames currently waiting in VRAM. */
+uint32_t sh4der_mpeg2_pvr_ring_queued(const sh4der_mpeg2_pvr_t *p);
 
 /** \brief Upload decoded frame data to VRAM using shz_sq_memcpy32() (never sq_cpy). */
 void sh4der_mpeg2_pvr_upload_frame(sh4der_mpeg2_pvr_t *p,

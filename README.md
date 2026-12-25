@@ -1,4 +1,4 @@
-# dc-videocodec
+# AVCast
 
 Hybrid **SH-4 + PowerVR2/HACC** video codec layer and reference player for the Sega Dreamcast, with **Audio Lab** 3-mode spatial output (**Stereo**, **Pro Logic II**, and **Binaural Headphones**).
 
@@ -31,7 +31,7 @@ Designed to be readable by humans **and** unambiguous for AI coding agents helpi
 
 ### 1. External Dependencies
 
-`dc-videocodec` calls these libraries by include path (none are copied into this repo):
+`AVCast` calls these libraries by include path (none are copied into this repo):
 
 | Key in `config/config.local` | Library | Purpose |
 |---|---|---|
@@ -47,8 +47,8 @@ Designed to be readable by humans **and** unambiguous for AI coding agents helpi
 
 ```bash
 git clone https://github.com/gyrovorbis/sh4zam.git
-git clone -b staging https://github.com/JiltedValkyrie/kosmaths.git
-git clone -b staging https://github.com/JiltedValkyrie/SH4DER-PVR.git
+git clone https://github.com/JiltedValkyrie/kosmaths.git
+git clone https://github.com/JiltedValkyrie/SH4DER-PVR.git
 git clone https://github.com/JiltedValkyrie/HACC.git
 git clone https://github.com/JiltedValkyrie/audio-lab.git
 ```
@@ -82,8 +82,8 @@ python3 tools/build.py
 `tools/build.py` runs four gates in order:
 1. **Forbidden-call gate** — confirms zero `sq_cpy`, `memcpy`, `memmove`, `memset`, `pvr_prim`, or `<math.h>` calls.
 2. **Host verification** (`gcc -O2 -Wall -Wextra -Werror`) — tests `ksma_idct8x8`, `ksma_mc_block_u8`, Audio Lab (`STEREO`, `PLII`, `BINAURAL HP`), playlist parser, and 30-frame MPEG-2 + HACC B-frame MSE against `ffmpeg`.
-3. **Dreamcast ELF** (`kos-cc -O3 -m4-single`) — outputs `build/dc_videocodec_player.elf` and verifies `ELF32` / `SuperH SH`.
-4. **Unpadded GDEmu CDI** (`mkdcdisc -N`) — outputs `build/dc_videocodec_player.cdi` (< 100 MB).
+3. **Dreamcast ELF** (`kos-cc -O3 -m4-single`) — outputs `build/kos-player/avcast_player.elf` and verifies `ELF32` / `SuperH SH`.
+4. **Unpadded GDEmu CDI** (`mkdcdisc -N`) — outputs `build/kos-player/avcast_player.cdi` (< 350 MB).
 
 ---
 
@@ -118,6 +118,32 @@ pvr_list_finish();
 
 sh4der_pvrx_scene_finish();
 ```
+
+### Optional RAM-Budgeted Look-Ahead Buffer (`sh4der_mpeg2_ring_t`) + VRAM Streaming Ring
+
+Look-ahead buffering is **strictly optional** — calling `sh4der_mpeg2_decode_next()` directly uses zero extra RAM. In the Dreamcast player, frames stream **VRAM-first** through a multi-slot YUV422 texture ring (`sh4der_mpeg2_pvr_t`, auto-sized from `pvr_mem_available()`) with double-buffered Hybrid HACC atlases for true TA/CORE overlap (`pvr_wait_ready()` only, never `pvr_wait_render_done()` per frame). `sh4der_mpeg2_ring_t` adds an optional 32-byte-aligned **Main-RAM overflow ring** sized by **available RAM**, not seconds (since `320x240` YUV420 is `112.5 KB/frame` while `640x480` is `450 KB/frame`).
+
+| `ram_budget_bytes` | Recommended Use | Approx. `320x240` Capacity |
+|---|---|---|
+| `0` | Direct 1-frame decode (lowest RAM, zero pre-roll) | 0 frames |
+| `1.5 - 2.5 MB` | Embedded cutscenes inside a memory-tight DC game | ~13 - 22 frames |
+| `5 - 8 MB` | Dedicated player on stock 16 MB Dreamcast | ~45 - 70 frames (~2 - 3 s) |
+| `query_ram_budget(3MB, 0)` | Auto-scales on 32 MB modded Dreamcasts | Available RAM − 3 MB |
+
+```c
+sh4der_mpeg2_ring_t ring;
+sh4der_mpeg2_ring_cfg_t rcfg = {
+    .ram_budget_bytes = sh4der_mpeg2_ring_query_ram_budget(3u * 1024u * 1024u,
+                                                           8u * 1024u * 1024u),
+    .max_frames       = 0u,
+    .preroll_pct      = 45u,    /* 35..60% fill on Play/Seek before audio starts */
+    .decode_budget_us = 14000u  /* max CPU us/tick spent decoding ahead */
+};
+sh4der_mpeg2_ring_init(&ring, &rcfg);
+sh4der_mpeg2_ring_preroll(&ring, &dec, gpu_b, 650000u);
+```
+
+In the reference player, the timeline scrubber renders a **YouTube-style grey buffer bar** past the cyan playhead showing how far ahead the ring is buffered.
 
 ### Audio Lab (`include/dcv_audio.h`)
 

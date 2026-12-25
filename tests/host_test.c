@@ -1,5 +1,5 @@
 /*
-   dc-videocodec: Host Verification Suite
+   AVCast: Host Verification Suite
 
    host_test.c
    Copyright (c) 2026 Jilted Valkyrie
@@ -293,6 +293,113 @@ static int test_decode_first30(const char *m2v_path, const char *ref_yuv_path) {
     return 0;
 }
 
+static int test_ring_buffer(const char *m2v_path) {
+    static sh4der_mpeg2_dec_t dec;
+    sh4der_mpeg2_ring_t ring;
+    sh4der_mpeg2_ring_cfg_t cfg;
+    sh4der_mpeg2_frame_t f;
+    int32_t handle = -1;
+    uint32_t sw_popped = 0u, gpu_popped = 0u, gpu_b_seen = 0u;
+    uint32_t max_fill = 0u;
+    uint8_t *hacc_rgb = NULL;
+
+    /* 1. Disabled / opt-out mode (zero extra RAM) */
+    KSMA_ZERO_OBJECT(&cfg);
+    cfg.ram_budget_bytes = 0u;
+    if (sh4der_mpeg2_ring_init(&ring, &cfg) != 0 || ring.enabled != 0u) {
+        printf("FAIL: test_ring_buffer opt-out failed\n");
+        return 1;
+    }
+
+    if (!m2v_path || m2v_path[0] == '\0') {
+        printf("SKIP: test_ring_buffer decode (no .m2v path supplied)\n");
+        return 0;
+    }
+
+    if (sh4der_mpeg2_init(&dec) != 0) {
+        printf("FAIL: test_ring_buffer dec init\n");
+        return 1;
+    }
+    if (sh4der_mpeg2_open_file(&dec, m2v_path) != 0) {
+        sh4der_mpeg2_free(&dec);
+        printf("FAIL: test_ring_buffer open_file\n");
+        return 1;
+    }
+
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+    cfg.max_frames = 0u;
+    cfg.preroll_pct = 50u;
+    cfg.decode_budget_us = 14000u;
+    if (sh4der_mpeg2_ring_init(&ring, &cfg) != 0 || !ring.enabled) {
+        sh4der_mpeg2_free(&dec);
+        printf("FAIL: test_ring_buffer init 2MB failed\n");
+        return 1;
+    }
+
+    /* 2. SH-4 YUV look-ahead (60 frames through 2 MB ring) */
+    sh4der_mpeg2_ring_preroll(&ring, &dec, false, 0u);
+    max_fill = sh4der_mpeg2_ring_fill_pct(&ring);
+    if (sh4der_mpeg2_ring_queued(&ring) < 4u || max_fill < 40u) {
+        printf("FAIL: test_ring_buffer SW preroll q=%lu fill=%lu\n",
+               (unsigned long)sh4der_mpeg2_ring_queued(&ring), (unsigned long)max_fill);
+        sh4der_mpeg2_ring_free(&ring);
+        sh4der_mpeg2_free(&dec);
+        return 1;
+    }
+    while (sw_popped < 60u) {
+        while (sh4der_mpeg2_ring_can_accept(&ring, &dec, false)) {
+            if (sh4der_mpeg2_ring_decode_one(&ring, &dec, false) <= 0) break;
+        }
+        if (sh4der_mpeg2_ring_pop(&ring, &f, &handle) <= 0) break;
+        if (!f.y || !f.cb || !f.cr || f.stream_byte_off == 0u) {
+            printf("FAIL: test_ring_buffer SW popped invalid frame #%lu\n", (unsigned long)sw_popped);
+            sh4der_mpeg2_ring_free(&ring);
+            sh4der_mpeg2_free(&dec);
+            return 1;
+        }
+        sh4der_mpeg2_ring_release(&ring, handle);
+        sw_popped++;
+    }
+
+    /* 3. Mid-stream reset & switch to Hybrid HACC GPU B-frames (35 frames) */
+    sh4der_mpeg2_ring_reset(&ring);
+    sh4der_mpeg2_seek_byte(&dec, 0u);
+    sh4der_mpeg2_ring_preroll(&ring, &dec, true, 0u);
+    hacc_rgb = (uint8_t *)malloc(320u * 240u * 3u);
+    while (gpu_popped < 35u) {
+        while (sh4der_mpeg2_ring_can_accept(&ring, &dec, true)) {
+            if (sh4der_mpeg2_ring_decode_one(&ring, &dec, true) <= 0) break;
+        }
+        if (sh4der_mpeg2_ring_pop(&ring, &f, &handle) <= 0) break;
+        if (f.is_gpu_bframe && hacc_rgb) {
+            if (!f.fwd_y || !f.bwd_y) {
+                printf("FAIL: test_ring_buffer GPU B-frame missing buffered refs\n");
+                free(hacc_rgb);
+                sh4der_mpeg2_ring_free(&ring);
+                sh4der_mpeg2_free(&dec);
+                return 1;
+            }
+            sh4der_mpeg2_hacc_bframe_ref_rgb(&dec, &f, hacc_rgb);
+            gpu_b_seen++;
+        }
+        sh4der_mpeg2_ring_release(&ring, handle);
+        gpu_popped++;
+    }
+    free(hacc_rgb);
+    sh4der_mpeg2_ring_free(&ring);
+    sh4der_mpeg2_free(&dec);
+
+    if (sw_popped < 60u || gpu_popped < 35u || gpu_b_seen == 0u) {
+        printf("FAIL: test_ring_buffer counts sw=%lu gpu=%lu gpu_b=%lu\n",
+               (unsigned long)sw_popped, (unsigned long)gpu_popped, (unsigned long)gpu_b_seen);
+        return 1;
+    }
+    printf("PASS: test_ring_buffer (opt-out ok, SW=%lu fill=%lu%%, GPU=%lu B=%lu)\n",
+           (unsigned long)sw_popped, (unsigned long)max_fill,
+           (unsigned long)gpu_popped, (unsigned long)gpu_b_seen);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m2v = (argc >= 2) ? argv[1] : getenv("DCV_TEST_M2V");
     const char *ref = (argc >= 3) ? argv[2] : getenv("DCV_REF_YUV");
@@ -303,11 +410,12 @@ int main(int argc, char **argv) {
     errs += test_audio_modes();
     errs += test_playlist_parser();
     errs += test_decode_first30(m2v, ref);
+    errs += test_ring_buffer(m2v);
 
     if (errs != 0) {
-        printf("DC-VIDEOCODEC HOST TEST FAILED (%d errors)\n", errs);
+        printf("AVCAST HOST TEST FAILED (%d errors)\n", errs);
         return 1;
     }
-    printf("ALL DC-VIDEOCODEC HOST TESTS PASSED.\n");
+    printf("ALL AVCAST HOST TESTS PASSED.\n");
     return 0;
 }

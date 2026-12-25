@@ -1219,6 +1219,8 @@ int sh4der_mpeg2_open_file(sh4der_mpeg2_dec_t *dec, const char *path) {
     fseek(dec->fp, 0, SEEK_SET);
     dec->file_size = (sz > 0) ? (uint64_t)sz : 0u;
     dec->seq_valid = 0;
+    dec->ref_uid[0] = 0u;
+    dec->ref_uid[1] = 0u;
     return 0;
 }
 
@@ -1231,6 +1233,8 @@ int sh4der_mpeg2_open_mem(sh4der_mpeg2_dec_t *dec, const uint8_t *data, size_t s
     dec->mem_size = size;
     dec->file_size = (uint64_t)size;
     dec->seq_valid = 0;
+    dec->ref_uid[0] = 0u;
+    dec->ref_uid[1] = 0u;
     return 0;
 }
 
@@ -1261,6 +1265,8 @@ int sh4der_mpeg2_seek_byte(sh4der_mpeg2_dec_t *dec, uint64_t byte_offset) {
     dec->has_bwd = 0u;
     dec->pending_ref = 0u;
     dec->flushed_eof = 0u;
+    dec->ref_uid[0] = 0u;
+    dec->ref_uid[1] = 0u;
     return 0;
 }
 
@@ -1274,6 +1280,8 @@ static void fill_ref_frame_out(const sh4der_mpeg2_dec_t *dec, uint8_t slot,
     out->mb_h = dec->mb_h;
     out->pic_type = ptype;
     out->ref_slot = slot;
+    out->ref_uid = dec->ref_uid[slot];
+    out->stream_byte_off = sh4der_mpeg2_tell_byte(dec);
     out->y = dec->ref_y[slot];
     out->cb = dec->ref_cb[slot];
     out->cr = dec->ref_cr[slot];
@@ -1290,6 +1298,7 @@ static void fill_b_frame_out(sh4der_mpeg2_dec_t *dec, bool use_gpu_b,
     out->pic_type = SH4DER_MPEG2_PIC_B;
     out->frame_index = dec->display_index++;
     out->decode_us = dec_us;
+    out->stream_byte_off = sh4der_mpeg2_tell_byte(dec);
 
     if (!use_gpu_b) {
         out->y = dec->b_y;
@@ -1301,6 +1310,8 @@ static void fill_b_frame_out(sh4der_mpeg2_dec_t *dec, bool use_gpu_b,
     out->is_gpu_bframe = 1u;
     out->fwd_slot = dec->fwd_slot;
     out->bwd_slot = dec->bwd_slot;
+    out->fwd_ref_uid = dec->ref_uid[dec->fwd_slot];
+    out->bwd_ref_uid = dec->ref_uid[dec->bwd_slot];
     out->mb_count = dec->mb_count;
     out->mbs = dec->mbs;
     out->pos_blk_count = dec->pos_blk_count;
@@ -1425,6 +1436,11 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
             dec->decode_index++;
             if (is_ref) {
                 dec->ref_gen[dec->bwd_slot]++;
+                dec->next_ref_uid++;
+                if (dec->next_ref_uid == 0u) {
+                    dec->next_ref_uid = 1u;
+                }
+                dec->ref_uid[dec->bwd_slot] = dec->next_ref_uid;
             }
 
             if (!is_ref) {
@@ -1503,8 +1519,16 @@ static void hacc_sample_ref_halfpel(const ksma_yuv420_t *img, int x0, int y0,
 static void hacc_ref_draw_base_mbs(const sh4der_mpeg2_dec_t *dec,
                                    const sh4der_mpeg2_frame_t *frame,
                                    uint8_t *out_rgb) {
-    const ksma_yuv420_t fwd = dec_ref_yuv(dec, frame->fwd_slot);
-    const ksma_yuv420_t bwd = dec_ref_yuv(dec, frame->bwd_slot);
+    const ksma_yuv420_t fwd = ksma_yuv420_make(
+        (uint8_t *)(frame->fwd_y ? frame->fwd_y : dec->ref_y[frame->fwd_slot]),
+        (uint8_t *)(frame->fwd_cb ? frame->fwd_cb : dec->ref_cb[frame->fwd_slot]),
+        (uint8_t *)(frame->fwd_cr ? frame->fwd_cr : dec->ref_cr[frame->fwd_slot]),
+        dec->coded_w, dec->coded_h);
+    const ksma_yuv420_t bwd = ksma_yuv420_make(
+        (uint8_t *)(frame->bwd_y ? frame->bwd_y : dec->ref_y[frame->bwd_slot]),
+        (uint8_t *)(frame->bwd_cb ? frame->bwd_cb : dec->ref_cb[frame->bwd_slot]),
+        (uint8_t *)(frame->bwd_cr ? frame->bwd_cr : dec->ref_cr[frame->bwd_slot]),
+        dec->coded_w, dec->coded_h);
     const uint32_t w = frame->width;
     const uint32_t h = frame->height;
     uint32_t i, y, x;

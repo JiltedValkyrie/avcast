@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Config-driven build & verification script for dc-videocodec.
+"""Config-driven build & verification script for AVCast.
 
 Steps:
   A. Forbidden-call gate (no sq_cpy / memcpy / memmove / memset / pvr_prim / <math.h>)
@@ -153,6 +153,7 @@ def step_host_test(cfg: dict) -> None:
         f'-I "{alab}/src/effects" '
         f'tests/host_test.c '
         f'src/mpeg2/sh4der_mpeg2_dec.c '
+        f'src/mpeg2/sh4der_mpeg2_ring.c '
         f'src/audio/dcv_audio.c '
         f'"{shz}/source/sw/shz_xmtrx_sw.c" '
         f'-lm -o "{to_msys(out_exe)}"',
@@ -170,7 +171,7 @@ def step_dc_elf(cfg: dict) -> None:
     ksma = to_msys(Path(cfg["KOSMATHS_DIR"]))
     hacc = to_msys(Path(cfg["HACC_DIR"]))
     alab = to_msys(Path(cfg["AUDIO_LAB_DIR"]))
-    elf = BUILD_DIR / "dc_videocodec_player.elf"
+    elf = BUILD_DIR / "avcast_player.elf"
 
     run_msys_script(bash, "dcv_dc_elf", [
         f'cd "{to_msys(ROOT)}"',
@@ -188,6 +189,7 @@ def step_dc_elf(cfg: dict) -> None:
         f'-isystem "{shz}/include" -I "{hacc}/include" -I "{alab}/src/effects")',
         'objects=()',
         'for src in src/player/dcv_player.c src/mpeg2/sh4der_mpeg2_dec.c '
+        'src/mpeg2/sh4der_mpeg2_ring.c '
         'src/mpeg2/sh4der_mpeg2_pvr.c src/audio/dcv_audio.c '
         f'"{pvr}/src/sh4der_pvrx.c" "{shz}/source/sh4/shz_mem_sh4.s" '
         f'"{shz}/source/sh4/shz_xmtrx_sh4.s"; do',
@@ -236,8 +238,8 @@ def step_build_cdi(cfg: dict) -> None:
                 copied += 1
     print(f"  Staged {copied} media files from {playlist}")
 
-    elf = BUILD_DIR / "dc_videocodec_player.elf"
-    cdi = BUILD_DIR / "dc_videocodec_player.cdi"
+    elf = BUILD_DIR / "avcast_player.elf"
+    cdi = BUILD_DIR / "avcast_player.cdi"
     refuse_c(cdi)
     if cdi.exists():
         cdi.unlink()
@@ -248,8 +250,8 @@ def step_build_cdi(cfg: dict) -> None:
         "-F", "cdi",
         "-N",
         "-D", str(stage),
-        "-s", "DCVC0002",
-        "-n", "DC_VIDEOCODEC",
+        "-s", "AVCAST01",
+        "-n", "AVCAST",
         "--no-banner",
         "--disable-color",
         "--temp-dir", str(BUILD_TMP),
@@ -272,8 +274,8 @@ def main() -> None:
     step_host_test(cfg)
     step_dc_elf(cfg)
     step_build_cdi(cfg)
-    print("\nSUMMARY: dc-videocodec build and host verification completed cleanly.")
-    print("NOTE: build/dc_videocodec_player.cdi is NOT RUN until booted on hardware.")
+    print("\nSUMMARY: AVCast build and host verification completed cleanly.")
+    print("NOTE: build/kos-player/avcast_player.cdi is NOT RUN until booted on hardware.")
 
 
 if __name__ == "__main__":
