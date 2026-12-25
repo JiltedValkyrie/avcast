@@ -1,0 +1,12 @@
+config/config.local
+build/
+out/
+*.o
+*.d
+*.elf
+*.bin
+*.cdi
+__pycache__/
+assets/videos/*.m2v
+assets/videos/*.wav
+assets/videos/*.yuv
