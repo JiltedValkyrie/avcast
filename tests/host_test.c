@@ -56,7 +56,22 @@ static int test_ksma_kernels(void) {
             return 1;
         }
     }
-    printf("PASS: test_ksma_kernels (inv256 err=%.6f, MC SWAR exact)\n", err);
+    /* Check Holly 4x(8x8) Y sub-block packing order: Y0, Y1, Y2, Y3 at offsets 128, 192, 256, 320 */
+    {
+        uint8_t yp[16u * 16u], up[8u * 8u], vp[8u * 8u], mb[384u];
+        ksma_yuv420_t img = ksma_yuv420_make(yp, up, vp, 16u, 16u);
+        for (i = 0u; i < 256u; i++) yp[i] = (uint8_t)i;
+        ksma_zero_bytes(up, sizeof(up));
+        ksma_zero_bytes(vp, sizeof(vp));
+        ksma_yuv420_pack_pvr_mb_row(mb, 1u, &img, 1u, 0u);
+        /* Y0(0,0)=0, Y1(8,0)=8, Y2(0,8)=128, Y3(8,8)=136 */
+        if (mb[128] != 0u || mb[192] != 8u || mb[256] != 128u || mb[320] != 136u) {
+            printf("FAIL: Holly 4x(8x8) Y order mismatch: %u %u %u %u (want 0 8 128 136)\n",
+                   mb[128], mb[192], mb[256], mb[320]);
+            return 1;
+        }
+    }
+    printf("PASS: test_ksma_kernels (inv256 err=%.6f, MC SWAR exact, Holly 4x8x8 Y ok)\n", err);
     return 0;
 }
 

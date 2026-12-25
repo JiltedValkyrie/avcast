@@ -135,7 +135,9 @@ def step_host_test(cfg: dict) -> None:
     args = ""
     assets = Path(cfg.get("VIDEO_ASSETS_DIR", ""))
     ref_yuv = Path(cfg.get("REF_YUV_PATH", ""))
-    m2v = assets / "dbz_somewhere_i_belong.m2v"
+    m2v = assets / "DBZ_LP.M2V"
+    if not m2v.is_file():
+        m2v = assets / "dbz_somewhere_i_belong.m2v"
     if m2v.is_file():
         args += f' "{to_msys(m2v)}"'
         if ref_yuv.is_file():
@@ -201,14 +203,13 @@ def step_dc_elf(cfg: dict) -> None:
 def step_build_cdi(cfg: dict) -> None:
     mkdcdisc = Path(cfg.get("MKDCDISC", ""))
     assets = Path(cfg.get("VIDEO_ASSETS_DIR", ""))
-    src_m2v = assets / "dbz_somewhere_i_belong.m2v"
-    src_wav = assets / "dbz_somewhere_i_belong.wav"
+    playlist = assets / "PLAYLIST.TXT"
 
-    if not mkdcdisc.is_file() or not src_m2v.is_file() or not src_wav.is_file():
-        print("== Step D: SKIP CDI (mkdcdisc or video assets not configured) ==")
+    if not mkdcdisc.is_file() or not playlist.is_file():
+        print("== Step D: SKIP CDI (mkdcdisc or PLAYLIST.TXT not configured) ==")
         return
 
-    print("== Step D: Building unpadded GDEmu CDI image ==", flush=True)
+    print("== Step D: Building unpadded GDEmu CDI image (all playlist videos) ==", flush=True)
     stage = BUILD_DIR / "disc_stage"
     videos_stage = stage / "VIDEOS"
     refuse_c(stage)
@@ -216,14 +217,21 @@ def step_build_cdi(cfg: dict) -> None:
         shutil.rmtree(stage)
     videos_stage.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(src_m2v, videos_stage / "DBZ_LP.M2V")
-    shutil.copy2(src_wav, videos_stage / "DBZ_LP.WAV")
-    (videos_stage / "PLAYLIST.TXT").write_text(
-        "# title|m2v_path|wav_path|width|height|fps|duration_sec\n"
-        "DBZ - Linkin Park: Somewhere I Belong|DBZ_LP.M2V|DBZ_LP.WAV|320|240|25|213\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    shutil.copy2(playlist, videos_stage / "PLAYLIST.TXT")
+    copied = 0
+    for raw in playlist.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("|")
+        for idx in (1, 2):
+            if idx < len(parts) and parts[idx]:
+                src = assets / parts[idx]
+                if not src.is_file():
+                    raise SystemExit(f"Missing playlist asset: {src}")
+                shutil.copy2(src, videos_stage / parts[idx])
+                copied += 1
+    print(f"  Staged {copied} media files from {playlist}")
 
     elf = BUILD_DIR / "dc_videocodec_player.elf"
     cdi = BUILD_DIR / "dc_videocodec_player.cdi"
@@ -237,7 +245,7 @@ def step_build_cdi(cfg: dict) -> None:
         "-F", "cdi",
         "-N",
         "-D", str(stage),
-        "-s", "DCVC0001",
+        "-s", "DCVC0002",
         "-n", "DC_VIDEOCODEC",
         "--no-banner",
         "--disable-color",
@@ -251,8 +259,8 @@ def step_build_cdi(cfg: dict) -> None:
     sz = cdi.stat().st_size
     mb = sz / (1024.0 * 1024.0)
     print(f"  CDI: {cdi} ({sz} bytes, {mb:.2f} MB)")
-    if sz >= 100 * 1024 * 1024:
-        raise SystemExit(f"CDI unexpectedly large ({mb:.2f} MB >= 100 MB)")
+    if sz >= 350 * 1024 * 1024:
+        raise SystemExit(f"CDI unexpectedly large ({mb:.2f} MB >= 350 MB)")
 
 
 def main() -> None:

@@ -217,6 +217,75 @@ static int peek_next_slice_code(sh4der_mpeg2_dec_t *dec) {
     }
 }
 
+/* ======================================================================== */
+/* O(1) VLC Lookup Tables (built once in sh4der_mpeg2_init)                 */
+/* ======================================================================== */
+
+typedef struct {
+    int8_t  val;
+    uint8_t len;
+} m2_lut_vlc_t;
+
+typedef struct {
+    uint8_t run;
+    uint8_t level;
+    uint8_t len;
+    uint8_t pad;
+} m2_lut_rl_t;
+
+static m2_lut_vlc_t g_lut_mba[256];
+static m2_lut_vlc_t g_lut_cbp[512];
+static m2_lut_vlc_t g_lut_mv[1024];
+static m2_lut_rl_t  g_lut_b14[256];
+static int          g_lut_ready = 0;
+
+static void build_vlc_lut(m2_lut_vlc_t *lut, size_t bits, const m2_vlc_t *tbl) {
+    const size_t size = (size_t)1u << bits;
+    size_t i;
+
+    ksma_zero_bytes(lut, size * sizeof(*lut));
+    for (i = 0u; tbl[i].len != 0u; i++) {
+        if (tbl[i].len > bits) {
+            continue;
+        }
+        const uint32_t shift = (uint32_t)bits - (uint32_t)tbl[i].len;
+        const size_t start = (size_t)tbl[i].code << shift;
+        const size_t count = (size_t)1u << shift;
+        size_t j;
+        for (j = 0u; j < count; j++) {
+            lut[start + j].val = tbl[i].val;
+            lut[start + j].len = tbl[i].len;
+        }
+    }
+}
+
+static void init_vlc_luts(void) {
+    size_t i;
+    if (g_lut_ready) {
+        return;
+    }
+    build_vlc_lut(g_lut_mba, 8u, m2_vlc_mba);
+    build_vlc_lut(g_lut_cbp, 9u, m2_vlc_cbp);
+    build_vlc_lut(g_lut_mv, 10u, m2_vlc_mv);
+
+    ksma_zero_bytes(g_lut_b14, sizeof(g_lut_b14));
+    for (i = 0u; m2_b14_tbl[i].len != 0u; i++) {
+        if (m2_b14_tbl[i].len > 8u) {
+            continue;
+        }
+        const uint32_t shift = 8u - (uint32_t)m2_b14_tbl[i].len;
+        const size_t start = (size_t)m2_b14_tbl[i].code << shift;
+        const size_t count = (size_t)1u << shift;
+        size_t j;
+        for (j = 0u; j < count; j++) {
+            g_lut_b14[start + j].run   = m2_b14_tbl[i].run;
+            g_lut_b14[start + j].level = m2_b14_tbl[i].level;
+            g_lut_b14[start + j].len   = m2_b14_tbl[i].len;
+        }
+    }
+    g_lut_ready = 1;
+}
+
 static int bs_decode_vlc(sh4der_mpeg2_dec_t *dec, const m2_vlc_t *tbl, int max_len) {
     const uint32_t bits = bs_peek(dec, max_len);
     int i;
@@ -227,6 +296,33 @@ static int bs_decode_vlc(sh4der_mpeg2_dec_t *dec, const m2_vlc_t *tbl, int max_l
             bs_flush(dec, tbl[i].len);
             return tbl[i].val;
         }
+    }
+    return -1;
+}
+
+static inline int bs_decode_mba_fast(sh4der_mpeg2_dec_t *dec) {
+    const uint32_t b8 = bs_peek(dec, 8);
+    if (g_lut_mba[b8].len != 0u) {
+        bs_flush(dec, g_lut_mba[b8].len);
+        return g_lut_mba[b8].val;
+    }
+    return bs_decode_vlc(dec, m2_vlc_mba, 11);
+}
+
+static inline int bs_decode_cbp_fast(sh4der_mpeg2_dec_t *dec) {
+    const uint32_t b9 = bs_peek(dec, 9);
+    if (g_lut_cbp[b9].len != 0u) {
+        bs_flush(dec, g_lut_cbp[b9].len);
+        return g_lut_cbp[b9].val;
+    }
+    return -1;
+}
+
+static inline int bs_decode_mv_fast(sh4der_mpeg2_dec_t *dec) {
+    const uint32_t b10 = bs_peek(dec, 10);
+    if (g_lut_mv[b10].len != 0u) {
+        bs_flush(dec, g_lut_mv[b10].len);
+        return g_lut_mv[b10].val;
     }
     return -1;
 }
@@ -347,7 +443,19 @@ static int decode_dct_rl(sh4der_mpeg2_dec_t *dec, int first_non_intra,
         return 1;
     }
 
-    for (i = 0; m2_b14_tbl[i].len != 0; i++) {
+    /* O(1) lookup for common B.14 codes (length 2..8). */
+    {
+        const uint32_t b8 = v >> 8;
+        if (g_lut_b14[b8].len != 0u) {
+            bs_flush(dec, g_lut_b14[b8].len);
+            *run_out = g_lut_b14[b8].run;
+            *level_out = bs_get_bit(dec) ? -((int)g_lut_b14[b8].level)
+                                         : (int)g_lut_b14[b8].level;
+            return 1;
+        }
+    }
+
+    for (i = 23; m2_b14_tbl[i].len != 0; i++) {
         const uint32_t shift = (uint32_t)(16 - m2_b14_tbl[i].len);
         if ((v >> shift) == m2_b14_tbl[i].code) {
             bs_flush(dec, m2_b14_tbl[i].len);
@@ -367,7 +475,7 @@ static int decode_motion_vec(sh4der_mpeg2_dec_t *dec, int s, int t, int *mv_out)
     const int high = (16 * f) - 1;
     const int low = -16 * f;
     const int range = 32 * f;
-    const int code = bs_decode_vlc(dec, m2_vlc_mv, 10);
+    const int code = bs_decode_mv_fast(dec);
     int delta = 0;
     int mv;
 
@@ -416,13 +524,13 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
         idx += run;
         if (idx < 64) {
             const int pos = scan[idx];
+            const int sgn = (level > 0) ? 1 : -1;
+            const uint32_t mag = (uint32_t)((level > 0) ? level : -level);
             int val;
             if (is_intra) {
-                val = (level * (int)qmat[pos] * qscale) / 16;
+                val = (int)((mag * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 4) * sgn;
             } else {
-                const int sgn = (level > 0) ? 1 : -1;
-                const int mag = (level > 0) ? level : -level;
-                val = ((2 * mag + 1) * (int)qmat[pos] * qscale) / 32 * sgn;
+                val = (int)(((2u * mag + 1u) * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 5) * sgn;
             }
             qf[pos] = (int16_t)ksma_clamp_i32(val, -2048, 2047);
         }
@@ -659,7 +767,7 @@ static int decode_mba_increment(sh4der_mpeg2_dec_t *dec) {
         if (bs_peek(dec, 23) == 0u) {
             return -1;
         }
-        inc = bs_decode_vlc(dec, m2_vlc_mba, 11);
+        inc = bs_decode_mba_fast(dec);
         if (inc < 0) {
             return -1;
         }
@@ -898,7 +1006,7 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
         if (is_intra) {
             cbp = M2_CBP_ALL;
         } else if (has_pat) {
-            cbp = bs_decode_vlc(dec, m2_vlc_cbp, 9);
+            cbp = bs_decode_cbp_fast(dec);
             if (cbp < 0) cbp = 0;
         }
 
@@ -929,6 +1037,7 @@ int sh4der_mpeg2_init(sh4der_mpeg2_dec_t *dec) {
     const size_t intra_sz = (size_t)SH4DER_MPEG2_INTRA_W * SH4DER_MPEG2_INTRA_H * 2u;
     int i;
 
+    init_vlc_luts();
     KSMA_ZERO_OBJECT(dec);
     for (i = 0; i < 2; i++) {
         dec->ref_y[i]  = (uint8_t *)m2_alloc_aligned32(luma_sz);

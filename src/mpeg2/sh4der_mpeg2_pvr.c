@@ -229,6 +229,18 @@ void sh4der_mpeg2_pvr_upload_frame(sh4der_mpeg2_pvr_t *p,
                       frame->intra_blk_count, SH4DER_MPEG2_INTRA_COLS, SH4DER_MPEG2_INTRA_W);
 }
 
+static inline uint32_t pvr_sq_quad(uint32_t sq,
+                                   float x0, float y0, float x1, float y1,
+                                   float z,
+                                   float u0, float v0, float u1, float v1,
+                                   uint32_t col) {
+    sq = sh4der_sqsend_vtx(sq, PVR_CMD_VERTEX,     x0, y0, z, u0, v0, col);
+    sq = sh4der_sqsend_vtx(sq, PVR_CMD_VERTEX,     x1, y0, z, u1, v0, col);
+    sq = sh4der_sqsend_vtx(sq, PVR_CMD_VERTEX,     x0, y1, z, u0, v1, col);
+    sq = sh4der_sqsend_vtx(sq, PVR_CMD_VERTEX_EOL, x1, y1, z, u1, v1, col);
+    return sq;
+}
+
 static void pvr_draw_atlas_blks(const pvr_poly_hdr_t *hdr,
                                 const sh4der_mpeg2_res_blk_t *blks,
                                 uint32_t count,
@@ -239,8 +251,13 @@ static void pvr_draw_atlas_blks(const pvr_poly_hdr_t *hdr,
                                 float z,
                                 bool use_exp_mod) {
     static const uint32_t mod_col[4] = { HACC_COL_WHITE, HACC_COL_HALF, 0xff404040u, 0xff202020u };
-    uint32_t i;
+    uint32_t sq, i;
 
+    if (count == 0u) {
+        return;
+    }
+    sq = sh4der_sqsend_begin();
+    sq = sh4der_sqsend_hdr(sq, hdr);
     for (i = 0u; i < count; i++) {
         const sh4der_mpeg2_res_blk_t *blk = &blks[i];
         const float ax = (float)((blk->atlas_idx % cols) * 8u);
@@ -249,11 +266,12 @@ static void pvr_draw_atlas_blks(const pvr_poly_hdr_t *hdr,
         const float dy0 = y0 + (float)blk->dst_y * scale.y;
         const uint32_t col = use_exp_mod ? mod_col[blk->exp_shift & 3u] : HACC_COL_WHITE;
 
-        hacc_sq_rect(hdr, dx0, dy0, dx0 + 8.0f * scale.x, dy0 + 8.0f * scale.y, z,
-                     ax * inv_atlas.x, ay * inv_atlas.y,
-                     (ax + 8.0f) * inv_atlas.x, (ay + 8.0f) * inv_atlas.y,
-                     col, col);
+        sq = pvr_sq_quad(sq, dx0, dy0, dx0 + 8.0f * scale.x, dy0 + 8.0f * scale.y, z,
+                         ax * inv_atlas.x, ay * inv_atlas.y,
+                         (ax + 8.0f) * inv_atlas.x, (ay + 8.0f) * inv_atlas.y,
+                         col);
     }
+    sh4der_sqsend_end(sq);
 }
 
 void sh4der_mpeg2_pvr_draw_op(const sh4der_mpeg2_pvr_t *p,
