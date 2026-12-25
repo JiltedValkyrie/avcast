@@ -42,7 +42,7 @@
 #define BG_BYTES        (DCV_UI_BG_W * DCV_UI_BG_H * 2u)
 #define ICONS_BYTES     (DCV_UI_ICONS_W * DCV_UI_ICONS_H * 2u)
 
-#define WAV_BUF_BYTES   65536u
+#define WAV_BUF_BYTES   32768u
 #define QUIT_MASK       (CONT_START | CONT_A | CONT_B | CONT_X | CONT_Y)
 
 /* Icon indices in dcv_ui_icons_4444 (8x2 grid of 32x32 cells) */
@@ -97,7 +97,6 @@ static snd_stream_hnd_t g_snd_hnd = SND_STREAM_INVALID;
 static uint8_t          g_wav_buf[WAV_BUF_BYTES] __attribute__((aligned(32)));
 static int              g_audio_active;
 static int              g_volume = 220;
-static int              g_need_render_wait;
 
 static const char *mode_name(sh4der_mpeg2_mode_t m) {
     switch (m) {
@@ -254,9 +253,26 @@ static float saira_measure(const char *s, float scale) {
 static void draw_saira_pass(float x, float y, float z, float scale, uint32_t col, const char *s) {
     const float inv_w = shz_invf_fsrra((float)HACC_SAIRA20_ATLAS_W);
     const float inv_h = shz_invf_fsrra((float)HACC_SAIRA20_ATLAS_H);
+    const char *p = s;
+    int has_drawable = 0;
     float cx = x;
-    uint32_t sq = sh4der_sqsend_begin();
+    uint32_t sq;
 
+    while (*p != '\0') {
+        const uint32_t ch = (uint32_t)(uint8_t)(*p++);
+        if (ch >= HACC_SAIRA20_FIRST_CH && ch <= HACC_SAIRA20_LAST_CH) {
+            const hacc_glyph_t *g = &hacc_saira20_glyphs[ch - HACC_SAIRA20_FIRST_CH];
+            if (g->w > 0u && g->h > 0u) {
+                has_drawable = 1;
+                break;
+            }
+        }
+    }
+    if (!has_drawable) {
+        return;
+    }
+
+    sq = sh4der_sqsend_begin();
     sq = sh4der_sqsend_hdr(sq, &g_hdr_saira_tr);
     while (*s != '\0') {
         const uint32_t ch = (uint32_t)(uint8_t)(*s++);
@@ -375,11 +391,18 @@ static void audio_open_wav(const char *path, al_output_mode_t audio_mode) {
     }
 
     dcv_audio_init(&g_audio_dsp, g_wav_rate, audio_mode);
-    g_snd_hnd = snd_stream_alloc(wav_stream_cb, SND_STREAM_BUFFER_MAX / 2);
+    g_snd_hnd = snd_stream_alloc(wav_stream_cb, SND_STREAM_BUFFER_MAX / 4);
     if (g_snd_hnd != SND_STREAM_INVALID) {
         snd_stream_volume(g_snd_hnd, g_volume);
         snd_stream_start(g_snd_hnd, (int)g_wav_rate, (g_wav_ch == 2u) ? 1 : 0);
         g_audio_active = 1;
+        printf("dcv: audio_open rate=%lu ch=%lu buf=%u\n",
+               (unsigned long)g_wav_rate, (unsigned long)g_wav_ch,
+               (unsigned)(SND_STREAM_BUFFER_MAX / 4));
+        fflush(stdout);
+    } else {
+        printf("dcv: audio_open snd_stream_alloc failed\n");
+        fflush(stdout);
     }
 }
 
@@ -394,25 +417,47 @@ static void audio_seek_ratio(float ratio) {
 
 static int open_playlist_entry(uint32_t idx, sh4der_mpeg2_mode_t mode,
                                al_output_mode_t audio_mode, int *has_frame) {
-    const sh4der_mpeg2_entry_t *e = &g_pl.items[idx];
+    const sh4der_mpeg2_entry_t *e;
     bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
 
+    if (g_pl.count == 0u || idx >= g_pl.count) {
+        *has_frame = 0;
+        return -1;
+    }
+    e = &g_pl.items[idx];
+
     audio_close();
-    if (sh4der_mpeg2_open_file(&g_dec, e->m2v_path) != 0) return -1;
+    if (sh4der_mpeg2_open_file(&g_dec, e->m2v_path) != 0) {
+        printf("dcv: open_entry failed m2v=%s\n", e->m2v_path);
+        fflush(stdout);
+        *has_frame = 0;
+        return -1;
+    }
     if (sh4der_mpeg2_decode_next(&g_dec, gpu_b, &g_frame) <= 0) {
+        printf("dcv: open_entry first decode failed m2v=%s\n", e->m2v_path);
+        fflush(stdout);
         sh4der_mpeg2_close(&g_dec);
+        *has_frame = 0;
         return -1;
     }
     if (g_pvr.initialized && (g_pvr.video_w != g_frame.width || g_pvr.video_h != g_frame.height)) {
         sh4der_mpeg2_pvr_free(&g_pvr);
     }
     if (!g_pvr.initialized && sh4der_mpeg2_pvr_init(&g_pvr, g_frame.width, g_frame.height) != 0) {
+        printf("dcv: open_entry pvr_init failed %lux%lu\n",
+               (unsigned long)g_frame.width, (unsigned long)g_frame.height);
+        fflush(stdout);
         sh4der_mpeg2_close(&g_dec);
+        *has_frame = 0;
         return -1;
     }
     sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
     audio_open_wav(e->wav_path, audio_mode);
     *has_frame = 1;
+    printf("dcv: open_entry ok idx=%lu %lux%lu fps=%lu\n",
+           (unsigned long)idx, (unsigned long)g_frame.width,
+           (unsigned long)g_frame.height, (unsigned long)(g_dec.fps + 0.5f));
+    fflush(stdout);
     return 0;
 }
 
@@ -516,7 +561,9 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
         const float sx0 = 96.0f, sx1 = 544.0f, sy = 338.0f;
         const float fx = sx0 + (sx1 - sx0) * ratio;
         draw_rect(sx0, sy - 4.0f, sx1, sy + 4.0f, 10.3f, 0xdc0a1844u);
-        draw_rect(sx0, sy - 4.0f, fx, sy + 4.0f, 10.4f, 0xff4bc3ffu);
+        if (fx > sx0 + 1.0f) {
+            draw_rect(sx0, sy - 4.0f, fx, sy + 4.0f, 10.4f, 0xff4bc3ffu);
+        }
         draw_icon(IC_THUMB, fx, sy, 18.0f, 10.6f, HACC_COL_WHITE);
     }
     snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu",
@@ -574,7 +621,7 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
 
     pvr_list_finish();
     sh4der_pvrx_scene_finish();
-    g_need_render_wait = 1;
+    sh4der_pvrx_wait_idle();
 }
 
 static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
@@ -605,7 +652,9 @@ static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
             const float sx0 = 88.0f, sx1 = 550.0f, sy = 420.0f;
             const float fx = sx0 + (sx1 - sx0) * ratio;
             draw_rect(sx0, sy - 4.0f, sx1, sy + 4.0f, 15.3f, 0xdc06102au);
-            draw_rect(sx0, sy - 4.0f, fx, sy + 4.0f, 15.4f, 0xff4bc3ffu);
+            if (fx > sx0 + 1.0f) {
+                draw_rect(sx0, sy - 4.0f, fx, sy + 4.0f, 15.4f, 0xff4bc3ffu);
+            }
             draw_icon(IC_THUMB, fx, sy, 14.0f, 15.6f, HACC_COL_WHITE);
         }
         snprintf(buf, sizeof(buf), "%02lu:%02lu:%02lu",
@@ -634,8 +683,85 @@ static void render_fullscreen(uint32_t cur_idx, sh4der_mpeg2_mode_t mode,
 
     pvr_list_finish();
     sh4der_pvrx_scene_finish();
-    g_need_render_wait = 1;
+    sh4der_pvrx_wait_idle();
 }
+
+#ifdef DCV_FLYCAST_TEST
+#define DCV_FB_R_CTRL      (*(volatile uint32_t *)0xa05f8044u)
+#define DCV_FB_R_SOF1      (*(volatile uint32_t *)0xa05f8050u)
+#define DCV_FB_R_SIZE      (*(volatile uint32_t *)0xa05f805cu)
+#define DCV_VRAM_LINEAR    0xa5000000u
+
+typedef struct dcv_shot_text {
+    char     line[100u * 6u + 1u];
+    uint32_t tokens;
+    uint16_t pixel;
+    uint32_t run;
+} dcv_shot_text_t;
+
+static const char dcv_hex_digit[] = "0123456789abcdef";
+
+static char *dcv_put_hex(char *out, uint32_t value, uint32_t nibbles) {
+    uint32_t n;
+    for (n = 0u; n < nibbles; n++) {
+        const uint32_t shift = (nibbles - 1u - n) * 4u;
+        *out++ = dcv_hex_digit[(value >> shift) & 0xfu];
+    }
+    return out;
+}
+
+static void dcv_put_run(dcv_shot_text_t *text) {
+    char *out = text->line + text->tokens * 6u;
+    out = dcv_put_hex(out, text->pixel, 4u);
+    out = dcv_put_hex(out, text->run - 1u, 2u);
+    *out = '\0';
+    text->tokens++;
+    if (text->tokens == 100u) {
+        puts(text->line);
+        text->tokens = 0u;
+    }
+}
+
+static void dcv_flycast_take_shot(const char *name) {
+    static dcv_shot_text_t text;
+    const uint32_t depth = (DCV_FB_R_CTRL >> 2) & 3u;
+    const uint32_t size = DCV_FB_R_SIZE;
+    const uint32_t row_bytes = ((size & 0x3ffu) + 1u) * 4u;
+    const uint32_t gap_bytes = (((size >> 20) & 0x3ffu) - 1u) * 4u;
+    const uint32_t width = row_bytes / 2u;
+    const int interlaced = (gap_bytes == row_bytes);
+    const uint32_t rows = (((size >> 10) & 0x3ffu) + 1u) * (interlaced ? 2u : 1u);
+    const uint32_t row_step = interlaced ? row_bytes : row_bytes + gap_bytes;
+    const uint8_t *fb = (const uint8_t *)(uintptr_t)(DCV_VRAM_LINEAR | DCV_FB_R_SOF1);
+    uint32_t y, x;
+
+    if (depth != 1u) {
+        printf("dcv_shot %s: not RGB565\n", name);
+        fflush(stdout);
+        return;
+    }
+    printf("SHOT %s %u %u\n", name, (unsigned)(width / 2u), (unsigned)(rows / 2u));
+    text.tokens = 0u;
+    text.run = 0u;
+    for (y = 0u; y < rows; y += 2u) {
+        const uint16_t *row = (const uint16_t *)(fb + y * row_step);
+        for (x = 0u; x < width; x += 2u) {
+            uint16_t px = row[x];
+            if (text.run != 0u && text.pixel == px && text.run < 256u) {
+                text.run++;
+            } else {
+                if (text.run != 0u) dcv_put_run(&text);
+                text.pixel = px;
+                text.run = 1u;
+            }
+        }
+    }
+    if (text.run != 0u) dcv_put_run(&text);
+    if (text.tokens != 0u) puts(text.line);
+    printf("SHOT_END %s\n", name);
+    fflush(stdout);
+}
+#endif
 
 int main(void) {
     pvr_init_params_t params = {
@@ -650,14 +776,22 @@ int main(void) {
     int fullscreen = 0, show_hud = 1, paused = 0, has_frame = 0;
     uint32_t prev_btn = 0u;
     uint64_t next_frame_us = 0u, last_fps_us = 0u;
-    uint32_t fps_frames = 0u;
+    uint32_t fps_frames = 0u, loop_frames = 0u;
     float disp_fps = 25.0f;
 
+    printf("dcv: boot\n");
+    fflush(stdout);
+
     vid_set_mode(DM_640x480, PM_RGB565);
-    if (pvr_init(&params) != 0) return 1;
+    if (pvr_init(&params) != 0) {
+        printf("dcv: pvr_init failed\n");
+        fflush(stdout);
+        return 1;
+    }
     sh4der_pvrx_wait_hook(1);
-    sh4der_pvrx_ta_errors_hook(1);
     pvr_set_bg_color(0.08f, 0.18f, 0.48f);
+    printf("dcv: pvr_init ok\n");
+    fflush(stdout);
 
     snd_stream_init();
     dcv_audio_init(&g_audio_dsp, 44100u, audio_mode);
@@ -665,17 +799,42 @@ int main(void) {
     g_saira_vram = pvr_mem_malloc(SAIRA_BYTES);
     g_bg_vram    = pvr_mem_malloc(BG_BYTES);
     g_icons_vram = pvr_mem_malloc(ICONS_BYTES);
-    if (!g_saira_vram || !g_bg_vram || !g_icons_vram || sh4der_mpeg2_init(&g_dec) != 0) {
+    if (!g_saira_vram || !g_bg_vram || !g_icons_vram) {
+        printf("dcv: ui vram alloc failed\n");
+        fflush(stdout);
+        goto cleanup;
+    }
+    if (sh4der_mpeg2_init(&g_dec) != 0) {
+        printf("dcv: mpeg2_init failed\n");
+        fflush(stdout);
         goto cleanup;
     }
     upload_ui_textures();
     init_ui_headers();
+    printf("dcv: ui_tex ok, mpeg2_init ok\n");
+    fflush(stdout);
 
     if (sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/VIDEOS/PLAYLIST.TXT") != 0 &&
         sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/videos/playlist.txt") != 0) {
         sh4der_mpeg2_playlist_init_default(&g_pl);
     }
-    open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+    printf("dcv: playlist count=%lu\n", (unsigned long)g_pl.count);
+    fflush(stdout);
+
+    /* Hook TA errors strictly after pvr_init and load (see sh4der_pvrx.c). */
+    sh4der_pvrx_ta_errors_hook(1);
+
+    /* Render initial UI frame immediately so the screen is never black at boot. */
+    render_main_ui(cur_idx, sel_idx, row, col, mode, audio_mode,
+                   loop_mode, paused, 0, disp_fps);
+    printf("dcv: first_ui_frame ok\n");
+    fflush(stdout);
+
+    {
+        int orc = open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+        printf("dcv: open_entry rc=%d has_frame=%d\n", orc, has_frame);
+        fflush(stdout);
+    }
     next_frame_us = timer_us_gettime64();
     last_fps_us = next_frame_us;
 
@@ -794,18 +953,15 @@ int main(void) {
             }
         }
 
-        /* Decode next frame & overlap with previous Holly render */
+        /* Decode next frame */
         now = timer_us_gettime64();
         if (!paused && now >= next_frame_us) {
             bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
             int rc = sh4der_mpeg2_decode_next(&g_dec, gpu_b, &g_frame);
-            uint32_t period = (uint32_t)(1000000.0f * shz_invf_fsrra(g_dec.fps));
+            const float fps = (g_dec.fps > 1.0f) ? g_dec.fps : 25.0f;
+            uint32_t period = (uint32_t)(1000000.0f * shz_invf_fsrra(fps));
             if (g_audio_active) snd_stream_poll(g_snd_hnd);
             if (rc > 0) {
-                if (g_need_render_wait) {
-                    sh4der_pvrx_wait_render_done_poll(SH4DER_PVRX_WAIT_US);
-                    g_need_render_wait = 0;
-                }
                 sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
                 next_frame_us = now + period;
                 fps_frames++;
@@ -826,16 +982,44 @@ int main(void) {
             last_fps_us = now;
         }
 
-        if (g_need_render_wait) {
-            sh4der_pvrx_wait_render_done_poll(SH4DER_PVRX_WAIT_US);
-            g_need_render_wait = 0;
-        }
         if (fullscreen && has_frame) {
             render_fullscreen(cur_idx, mode, audio_mode, show_hud, disp_fps);
         } else {
             render_main_ui(cur_idx, sel_idx, row, col, mode, audio_mode,
                            loop_mode, paused, has_frame, disp_fps);
         }
+
+        loop_frames++;
+        if (loop_frames <= 5u || (loop_frames % 60u) == 0u) {
+            sh4der_pvrx_ta_t ta;
+            sh4der_pvrx_ta_errors(&ta);
+            printf("dcv: frame=%lu has=%d fs=%d ta=(%lu,%lu,%lu,%lu,%lu,%lu) to=%lu mis=%lu\n",
+                   (unsigned long)loop_frames, has_frame, fullscreen,
+                   (unsigned long)ta.n[0], (unsigned long)ta.n[1], (unsigned long)ta.n[2],
+                   (unsigned long)ta.n[3], (unsigned long)ta.n[4], (unsigned long)ta.n[5],
+                   sh4der_pvrx_wait_timeouts(), sh4der_pvrx_wait_misuse());
+            fflush(stdout);
+        }
+
+#ifdef DCV_FLYCAST_TEST
+        if (loop_frames == 4u) {
+            seek_delta_pct(0.18f);
+        } else if (loop_frames == 12u) {
+            dcv_flycast_take_shot("dcv_main_ui");
+            fullscreen = 1;
+        } else if (loop_frames == 16u) {
+            sh4der_pvrx_ta_t ta;
+            sh4der_pvrx_ta_errors(&ta);
+            dcv_flycast_take_shot("dcv_fullscreen");
+            printf("dcv_flycast_test: TA_ERR=(%lu,%lu,%lu,%lu,%lu,%lu) TIMEOUTS=%lu MISUSE=%lu FRAMES=%lu DONE\n",
+                   (unsigned long)ta.n[0], (unsigned long)ta.n[1], (unsigned long)ta.n[2],
+                   (unsigned long)ta.n[3], (unsigned long)ta.n[4], (unsigned long)ta.n[5],
+                   sh4der_pvrx_wait_timeouts(), sh4der_pvrx_wait_misuse(),
+                   (unsigned long)loop_frames);
+            fflush(stdout);
+            break;
+        }
+#endif
     }
 
 cleanup:
