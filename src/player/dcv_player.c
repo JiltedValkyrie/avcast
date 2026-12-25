@@ -31,6 +31,13 @@
 
 #include "sh4der_pvrx.h"
 #include "sh4der_sqsend.h"
+#ifdef DCV_FLYCAST_TEST
+#define SH4DER_FAULT_EXIT_SCREEN 0
+#else
+#define SH4DER_FAULT_EXIT_SCREEN 1
+#endif
+#define SH4DER_FAULT_IMPL
+#include "sh4der_fault.h"
 #include "hacc/ui/saira_bold_20.h"
 
 #define SCR_W           640.0f
@@ -97,6 +104,47 @@ static snd_stream_hnd_t g_snd_hnd = SND_STREAM_INVALID;
 static uint8_t          g_wav_buf[WAV_BUF_BYTES] __attribute__((aligned(32)));
 static int              g_audio_active;
 static int              g_volume = 220;
+static sh4der_fault_crumbs_t g_fault_crumbs;
+static int              g_boot_row = 0;
+
+/* Pre-PVR direct framebuffer boot console (visible even if pvr_init hangs). */
+static void boot_vram_clear(uint16_t rgb565) {
+    uint32_t i;
+    const uint32_t total = 640u * 480u;
+    for (i = 0u; i < total; i++) {
+        vram_s[i] = rgb565;
+    }
+    g_boot_row = 0;
+}
+
+static void boot_log_vram(const char *msg) {
+    bfont_set_encoding(BFONT_CODE_ISO8859_1);
+    bfont_draw_str(vram_s + (uint32_t)(24 + g_boot_row * 26) * 640u + 24u,
+                   640, 1, (char *)msg);
+    g_boot_row++;
+    if (g_boot_row >= 16) {
+        g_boot_row = 0;
+    }
+    printf("dcv: %s\n", msg);
+    fflush(stdout);
+    sh4der_fault_beat(&g_fault_crumbs);
+}
+
+static void boot_halt_vram(const char *err) {
+    boot_log_vram(err);
+    boot_log_vram("HALTED - press START+A+B+X+Y to exit");
+    for (;;) {
+        maple_device_t *cont = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+        if (cont) {
+            cont_state_t *st = (cont_state_t *)maple_dev_status(cont);
+            if (st && (st->buttons & QUIT_MASK) == QUIT_MASK) {
+                break;
+            }
+        }
+        sh4der_fault_beat(&g_fault_crumbs);
+        thd_sleep(50);
+    }
+}
 
 static const char *mode_name(sh4der_mpeg2_mode_t m) {
     switch (m) {
@@ -763,6 +811,31 @@ static void dcv_flycast_take_shot(const char *name) {
 }
 #endif
 
+static void render_pvr_boot_status(const char *line1, const char *line2) {
+    sh4der_pvrx_scene_begin();
+
+    pvr_list_begin(PVR_LIST_OP_POLY);
+    hacc_sq_rect(&g_hdr_bg_op, 0.0f, 0.0f, SCR_W, SCR_H, 0.5f, 0.0f, 0.0f, 1.0f, 1.0f,
+                 HACC_COL_WHITE, HACC_COL_WHITE);
+    pvr_list_finish();
+
+    pvr_list_begin(PVR_LIST_TR_POLY);
+    draw_glass_panel(40.0f, 150.0f, 600.0f, 330.0f, 10.0f, 0xd0102a72u, 0xe89ad4ffu, 1);
+    draw_saira(72.0f, 184.0f, 11.0f, 1.0f, HACC_COL_WHITE, "DC-VIDEOCODEC LOADING...");
+    draw_rect(68.0f, 214.0f, 572.0f, 215.0f, 10.5f, 0xa08cc8ffu);
+    if (line1) {
+        draw_saira(72.0f, 236.0f, 11.0f, 0.80f, 0xffeef8ffu, line1);
+    }
+    if (line2) {
+        draw_saira(72.0f, 268.0f, 11.0f, 0.72f, 0xffb8dcffu, line2);
+    }
+    pvr_list_finish();
+
+    sh4der_pvrx_scene_finish();
+    sh4der_pvrx_wait_idle();
+    sh4der_fault_beat(&g_fault_crumbs);
+}
+
 int main(void) {
     pvr_init_params_t params = {
         { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_0 },
@@ -773,68 +846,126 @@ int main(void) {
     sh4der_mpeg2_loop_t loop_mode = SH4DER_MPEG2_LOOP_ALL;
     uint32_t cur_idx = 0u, sel_idx = 0u;
     int row = ROW_TRANSPORT, col = TB_PLAY;
-    int fullscreen = 0, show_hud = 1, paused = 0, has_frame = 0;
+    int fullscreen = 0, show_hud = 1, paused = 0, has_frame = 0, pre_decoded = 0;
     uint32_t prev_btn = 0u;
     uint64_t next_frame_us = 0u, last_fps_us = 0u;
     uint32_t fps_frames = 0u, loop_frames = 0u;
     float disp_fps = 25.0f;
+    char msg[96];
 
-    printf("dcv: boot\n");
-    fflush(stdout);
-
+    /* Step 1: Direct VRAM navy boot screen + fault catcher BEFORE pvr_init(). */
     vid_set_mode(DM_640x480, PM_RGB565);
-    if (pvr_init(&params) != 0) {
-        printf("dcv: pvr_init failed\n");
-        fflush(stdout);
-        return 1;
-    }
-    sh4der_pvrx_wait_hook(1);
-    pvr_set_bg_color(0.08f, 0.18f, 0.48f);
-    printf("dcv: pvr_init ok\n");
-    fflush(stdout);
+    boot_vram_clear(0x0010u);
+    sh4der_fault_init(&g_fault_crumbs);
+    sh4der_fault_stage(&g_fault_crumbs, "boot");
+    boot_log_vram("[1/10] BOOT OK (640x480 RGB565, PVR DMA=OFF)");
 
+    /* Step 2: Audio subsystem. */
+    sh4der_fault_stage(&g_fault_crumbs, "snd_init");
+    boot_log_vram("[2/10] snd_stream_init...");
     snd_stream_init();
     dcv_audio_init(&g_audio_dsp, 44100u, audio_mode);
+    boot_log_vram("[2/10] snd_stream_init + audio_dsp OK");
+
+    /* Step 3: MPEG-2 decoder buffers + VLC LUTs. */
+    sh4der_fault_stage(&g_fault_crumbs, "mpeg2_init");
+    boot_log_vram("[3/10] sh4der_mpeg2_init (alloc + VLC LUTs)...");
+    if (sh4der_mpeg2_init(&g_dec) != 0) {
+        boot_halt_vram("ERROR: sh4der_mpeg2_init failed");
+        goto cleanup;
+    }
+    boot_log_vram("[3/10] sh4der_mpeg2_init OK");
+
+    /* Step 4: Playlist manifest from disc. */
+    sh4der_fault_stage(&g_fault_crumbs, "playlist");
+    boot_log_vram("[4/10] Loading /cd/VIDEOS/PLAYLIST.TXT...");
+    if (sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/VIDEOS/PLAYLIST.TXT") != 0 &&
+        sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/videos/playlist.txt") != 0) {
+        sh4der_mpeg2_playlist_init_default(&g_pl);
+    }
+    snprintf(msg, sizeof(msg), "[4/10] Playlist count=%lu, track0=%.24s",
+             (unsigned long)g_pl.count, (g_pl.count > 0u) ? g_pl.items[0].m2v_path : "none");
+    boot_log_vram(msg);
+
+    /* Step 5: Open track 0 M2V & decode frame 0 before handing display to PVR. */
+    sh4der_fault_stage(&g_fault_crumbs, "open_m2v");
+    boot_log_vram("[5/10] Opening track 0 M2V & decoding frame 0...");
+    if (g_pl.count > 0u && sh4der_mpeg2_open_file(&g_dec, g_pl.items[0].m2v_path) == 0) {
+        if (sh4der_mpeg2_decode_next(&g_dec, false, &g_frame) > 0) {
+            pre_decoded = 1;
+            snprintf(msg, sizeof(msg), "[5/10] Frame 0 OK: %lux%lu %lufps",
+                     (unsigned long)g_frame.width, (unsigned long)g_frame.height,
+                     (unsigned long)(g_dec.fps + 0.5f));
+            boot_log_vram(msg);
+        } else {
+            boot_log_vram("[5/10] WARN: frame 0 decode failed");
+            sh4der_mpeg2_close(&g_dec);
+        }
+    } else {
+        boot_log_vram("[5/10] WARN: could not open track 0 M2V");
+    }
+
+    /* Step 6: Brief pause so steps 1-5 are readable on TV before PVR takes scanout. */
+    boot_log_vram("[6/10] Calling pvr_init()...");
+    thd_sleep(500);
+
+    /* Step 7: PVR init, re-arm fault catcher, upload UI textures. */
+    sh4der_fault_stage(&g_fault_crumbs, "pvr_init");
+    if (pvr_init(&params) != 0) {
+        boot_halt_vram("ERROR: pvr_init failed");
+        goto cleanup;
+    }
+    sh4der_fault_init(&g_fault_crumbs);
+    sh4der_pvrx_wait_hook(1);
+    pvr_set_bg_color(0.08f, 0.18f, 0.48f);
 
     g_saira_vram = pvr_mem_malloc(SAIRA_BYTES);
     g_bg_vram    = pvr_mem_malloc(BG_BYTES);
     g_icons_vram = pvr_mem_malloc(ICONS_BYTES);
     if (!g_saira_vram || !g_bg_vram || !g_icons_vram) {
-        printf("dcv: ui vram alloc failed\n");
-        fflush(stdout);
-        goto cleanup;
-    }
-    if (sh4der_mpeg2_init(&g_dec) != 0) {
-        printf("dcv: mpeg2_init failed\n");
-        fflush(stdout);
+        boot_halt_vram("ERROR: UI VRAM alloc failed");
         goto cleanup;
     }
     upload_ui_textures();
     init_ui_headers();
-    printf("dcv: ui_tex ok, mpeg2_init ok\n");
+    render_pvr_boot_status("[7/10] PVR init + UI textures OK",
+                           "Initializing MPEG-2 PVR VRAM buffers...");
+    printf("dcv: [7/10] pvr_init + ui_tex ok\n");
     fflush(stdout);
 
-    if (sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/VIDEOS/PLAYLIST.TXT") != 0 &&
-        sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/videos/playlist.txt") != 0) {
-        sh4der_mpeg2_playlist_init_default(&g_pl);
+    /* Step 8: MPEG-2 PVR VRAM buffers + initial YUV upload. */
+    sh4der_fault_stage(&g_fault_crumbs, "pvr_yuv");
+    if (pre_decoded) {
+        if (sh4der_mpeg2_pvr_init(&g_pvr, g_frame.width, g_frame.height) == 0) {
+            sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
+            has_frame = 1;
+            render_pvr_boot_status("[8/10] PVR YUV upload OK",
+                                   "Opening 44.1 kHz WAV audio stream...");
+            printf("dcv: [8/10] pvr_yuv ok\n");
+            fflush(stdout);
+        } else {
+            render_pvr_boot_status("[8/10] WARN: MPEG-2 PVR init failed",
+                                   "Continuing without video...");
+            sh4der_mpeg2_close(&g_dec);
+        }
     }
-    printf("dcv: playlist count=%lu\n", (unsigned long)g_pl.count);
+
+    /* Step 9: Open 44.1 kHz WAV stream. */
+    sh4der_fault_stage(&g_fault_crumbs, "wav_open");
+    if (has_frame) {
+        audio_open_wav(g_pl.items[cur_idx].wav_path, audio_mode);
+    }
+    render_pvr_boot_status("[9/10] Audio stream OK",
+                           "Hooking TA errors & starting player...");
+    printf("dcv: [9/10] wav_open ok has_frame=%d\n", has_frame);
     fflush(stdout);
 
-    /* Hook TA errors strictly after pvr_init and load (see sh4der_pvrx.c). */
+    /* Step 10: Hook TA errors strictly after pvr_init and load (see sh4der_pvrx.c). */
+    sh4der_fault_stage(&g_fault_crumbs, "ta_hook");
     sh4der_pvrx_ta_errors_hook(1);
-
-    /* Render initial UI frame immediately so the screen is never black at boot. */
-    render_main_ui(cur_idx, sel_idx, row, col, mode, audio_mode,
-                   loop_mode, paused, 0, disp_fps);
-    printf("dcv: first_ui_frame ok\n");
+    printf("dcv: [10/10] entering main loop\n");
     fflush(stdout);
 
-    {
-        int orc = open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
-        printf("dcv: open_entry rc=%d has_frame=%d\n", orc, has_frame);
-        fflush(stdout);
-    }
     next_frame_us = timer_us_gettime64();
     last_fps_us = next_frame_us;
 
@@ -842,6 +973,9 @@ int main(void) {
         maple_device_t *cont = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
         uint32_t btn = 0u, trig = 0u;
         uint64_t now;
+
+        sh4der_fault_beat(&g_fault_crumbs);
+        sh4der_fault_stage(&g_fault_crumbs, "input");
 
         if (cont) {
             cont_state_t *st = (cont_state_t *)maple_dev_status(cont);
@@ -853,7 +987,11 @@ int main(void) {
             }
         }
         prev_btn = btn;
-        if ((btn & QUIT_MASK) == QUIT_MASK) break;
+        sh4der_fault_frame(&g_fault_crumbs, loop_frames, btn, (unsigned)cur_idx, (unsigned)mode);
+        if ((btn & QUIT_MASK) == QUIT_MASK) {
+            sh4der_fault_disarm();
+            break;
+        }
 
         if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
 
@@ -948,12 +1086,13 @@ int main(void) {
                     if (col == AB_FULL)        fullscreen = 1;
                     else if (col == AB_MODE)   mode = (sh4der_mpeg2_mode_t)(((int)mode + 1) % SH4DER_MPEG2_MODE_COUNT);
                     else if (col == AB_CONFIG) loop_mode = (sh4der_mpeg2_loop_t)(((int)loop_mode + 1) % SH4DER_MPEG2_LOOP_COUNT);
-                    else if (col == AB_EXIT)   break;
+                    else if (col == AB_EXIT)   { sh4der_fault_disarm(); break; }
                 }
             }
         }
 
         /* Decode next frame */
+        sh4der_fault_stage(&g_fault_crumbs, "decode");
         now = timer_us_gettime64();
         if (!paused && now >= next_frame_us) {
             bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
@@ -962,6 +1101,7 @@ int main(void) {
             uint32_t period = (uint32_t)(1000000.0f * shz_invf_fsrra(fps));
             if (g_audio_active) snd_stream_poll(g_snd_hnd);
             if (rc > 0) {
+                sh4der_fault_stage(&g_fault_crumbs, "upload");
                 sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
                 next_frame_us = now + period;
                 fps_frames++;
@@ -982,6 +1122,7 @@ int main(void) {
             last_fps_us = now;
         }
 
+        sh4der_fault_stage(&g_fault_crumbs, "render");
         if (fullscreen && has_frame) {
             render_fullscreen(cur_idx, mode, audio_mode, show_hud, disp_fps);
         } else {
@@ -1017,6 +1158,7 @@ int main(void) {
                    sh4der_pvrx_wait_timeouts(), sh4der_pvrx_wait_misuse(),
                    (unsigned long)loop_frames);
             fflush(stdout);
+            sh4der_fault_disarm();
             break;
         }
 #endif
