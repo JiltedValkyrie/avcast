@@ -65,7 +65,7 @@ extern "C" {
 #define SH4DER_MPEG2_INTRA_COLS     32u
 #define SH4DER_MPEG2_INTRA_MAX_BLKS 1024u
 
-#define SH4DER_MPEG2_BS_BUF_BYTES   32768u
+#define SH4DER_MPEG2_BS_BUF_BYTES   262144u
 
 #define SH4DER_MPEG2_PLAYLIST_MAX   32u
 #define SH4DER_MPEG2_PATH_MAX       128u
@@ -192,8 +192,8 @@ typedef struct sh4der_mpeg2_dec {
     uint32_t coded_h;
     uint32_t frame_rate_code;
     float    fps;
-    uint8_t  intra_quant[64];
-    uint8_t  non_intra_quant[64];
+    uint8_t  intra_quant[64] __attribute__((aligned(8)));
+    uint8_t  non_intra_quant[64] __attribute__((aligned(8)));
 
     /* Picture coding extension. */
     int f_code[2][2];

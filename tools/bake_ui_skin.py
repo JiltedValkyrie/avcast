@@ -13,16 +13,26 @@ from PIL import Image, ImageDraw, ImageFilter
 OUT_HDR = Path(r"D:\workspace\dc-homebrew\dc-videocodec\src\player\dcv_ui_skin.h")
 
 
-def draw_swirl(img, cx, cy, max_r, color, width=3.0, turns=2.3):
-    drw = ImageDraw.Draw(img, "RGBA")
-    pts = []
-    for i in range(160):
-        t = i / 159.0
-        ang = t * turns * 2.0 * math.pi + 0.3
-        rad = t * max_r
-        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-    for i in range(len(pts) - 1):
-        drw.line([pts[i], pts[i + 1]], fill=color, width=max(1, int(round(width))))
+def draw_filmstrip(img, cx, cy, col):
+    d = ImageDraw.Draw(img, "RGBA")
+    # Vertical filmstrip frame (outer rails + top/mid/bottom dividers)
+    x0, y0, x1, y1 = cx - 11, cy - 13, cx + 11, cy + 13
+    d.rounded_rectangle((x0, y0, x1, y1), radius=2, fill=col)
+    # Center film frame cutouts (clear transparent holes)
+    clear = (0, 0, 0, 0)
+    d.rectangle((cx - 5, cy - 13, cx + 5, cy - 8), fill=clear)
+    d.rectangle((cx - 5, cy - 5,  cx + 5, cy + 5), fill=clear)
+    d.rectangle((cx - 5, cy + 8,  cx + 5, cy + 13), fill=clear)
+    # 4 sprocket holes on each side rail
+    for ry in (-10, -4, 2, 8):
+        d.rectangle((x0 + 2, cy + ry, x0 + 4, cy + ry + 3), fill=clear)
+        d.rectangle((x1 - 4, cy + ry, x1 - 2, cy + ry + 3), fill=clear)
+
+
+def draw_power_icon(img, cx, cy, col):
+    d = ImageDraw.Draw(img, "RGBA")
+    d.arc((cx - 9, cy - 8, cx + 9, cy + 10), start=300, end=240, fill=col, width=3)
+    d.line([(cx, cy - 11), (cx, cy)], fill=col, width=3)
 
 
 def bake_bg():
@@ -44,9 +54,11 @@ def bake_bg():
     bg = Image.alpha_composite(bg, glow)
 
     wm = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw_swirl(wm, 48, 31, 38, (10, 28, 86, 62), width=6, turns=2.3)
-    draw_swirl(wm, 214, 168, 34, (10, 28, 86, 54), width=5, turns=2.2)
-    draw_swirl(wm, 24, 228, 36, (10, 28, 86, 50), width=6, turns=2.2)
+    wd = ImageDraw.Draw(wm, "RGBA")
+    wd.ellipse((14, -8, 86, 64), outline=(140, 200, 255, 36), width=3)
+    wd.ellipse((178, 132, 248, 202), outline=(140, 200, 255, 28), width=3)
+    wd.line([(-10, 210), (266, 90)], fill=(120, 190, 255, 22), width=12)
+    wd.line([(-10, 240), (266, 120)], fill=(10, 28, 86, 26), width=6)
     bg = Image.alpha_composite(bg, wm).convert("RGB")
 
     px = bg.tobytes()
@@ -61,7 +73,7 @@ def bake_icons():
     # 256 x 64 = 8 columns x 2 rows of 32x32 cells
     sheet = Image.new("RGBA", (256, 64), (0, 0, 0, 0))
     col = (255, 255, 255, 255)
-    orange = (255, 120, 44, 255)
+    coral = (255, 136, 136, 255)
 
     def cell(idx):
         return (idx % 8) * 32 + 16, (idx // 8) * 32 + 16
@@ -110,12 +122,12 @@ def bake_icons():
         a = k * math.pi / 4.0
         d.ellipse((cx + math.cos(a) * 9 - 2, cy + math.sin(a) * 9 - 2,
                    cx + math.cos(a) * 9 + 2, cy + math.sin(a) * 9 + 2), fill=col)
-    # 10: exit orange swirl
+    # 10: exit power icon
     cx, cy = cell(10)
-    draw_swirl(sheet, cx, cy, 11.5, orange, width=2.8, turns=2.2)
-    # 11: logo swirl (slightly larger)
+    draw_power_icon(sheet, cx, cy, coral)
+    # 11: filmstrip logo icon
     cx, cy = cell(11)
-    draw_swirl(sheet, cx, cy, 13.0, orange, width=3.2, turns=2.25)
+    draw_filmstrip(sheet, cx, cy, col)
     # 12: scrubber thumb
     cx, cy = cell(12)
     d.ellipse((cx - 11, cy - 11, cx + 11, cy + 11), fill=(215, 245, 255, 255),

@@ -294,33 +294,49 @@ void sh4der_mpeg2_pvr_draw_op(const sh4der_mpeg2_pvr_t *p,
                                            (y1 - y0) * shz_invf_fsrra((float)frame->height));
     const shz_vec2_t inv_intra = shz_vec2_init(shz_invf_fsrra((float)SH4DER_MPEG2_INTRA_W),
                                                shz_invf_fsrra((float)SH4DER_MPEG2_INTRA_H));
-    uint32_t i;
+    uint32_t i, n_fwd = 0u, n_bwd = 0u, sq;
 
     for (i = 0u; i < frame->mb_count; i++) {
-        const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
-        const bool is_fwd = (m->flags & SH4DER_MPEG2_MB_FWD) != 0u;
-        const bool is_bwd = (m->flags & SH4DER_MPEG2_MB_BWD) != 0u;
-        const bool bidir = is_fwd && is_bwd;
-        const float bx = (float)m->mb_x * 16.0f;
-        const float by = (float)m->mb_y * 16.0f;
-        const float dx0 = x0 + bx * scale.x;
-        const float dy0 = y0 + by * scale.y;
-        const float dx1 = x0 + (bx + 16.0f) * scale.x;
-        const float dy1 = y0 + (by + 16.0f) * scale.y;
+        const uint8_t fl = frame->mbs[i].flags;
+        if (fl & SH4DER_MPEG2_MB_FWD) n_fwd++;
+        else if (fl & SH4DER_MPEG2_MB_BWD) n_bwd++;
+    }
 
-        if (is_fwd) {
+    if (n_fwd > 0u) {
+        sq = sh4der_sqsend_begin();
+        sq = sh4der_sqsend_hdr(sq, &p->hdr_ref_op[frame->fwd_slot & 1u]);
+        for (i = 0u; i < frame->mb_count; i++) {
+            const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
+            if (!(m->flags & SH4DER_MPEG2_MB_FWD)) continue;
+            const bool bidir = (m->flags & SH4DER_MPEG2_MB_BWD) != 0u;
+            const float bx = (float)m->mb_x * 16.0f;
+            const float by = (float)m->mb_y * 16.0f;
             const float u0 = (bx + (float)m->mv_fwd_x * 0.5f) * inv_tex.x;
             const float v0 = (by + (float)m->mv_fwd_y * 0.5f) * inv_tex.y;
             const uint32_t col = bidir ? HACC_COL_HALF : HACC_COL_WHITE;
-            hacc_sq_rect(&p->hdr_ref_op[frame->fwd_slot & 1u], dx0, dy0, dx1, dy1, 1.0f,
-                         u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y, col, col);
-        } else if (is_bwd) {
+            sq = pvr_sq_quad(sq, x0 + bx * scale.x, y0 + by * scale.y,
+                             x0 + (bx + 16.0f) * scale.x, y0 + (by + 16.0f) * scale.y,
+                             1.0f, u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y, col);
+        }
+        sh4der_sqsend_end(sq);
+    }
+
+    if (n_bwd > 0u) {
+        sq = sh4der_sqsend_begin();
+        sq = sh4der_sqsend_hdr(sq, &p->hdr_ref_op[frame->bwd_slot & 1u]);
+        for (i = 0u; i < frame->mb_count; i++) {
+            const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
+            if ((m->flags & SH4DER_MPEG2_MB_FWD) || !(m->flags & SH4DER_MPEG2_MB_BWD)) continue;
+            const float bx = (float)m->mb_x * 16.0f;
+            const float by = (float)m->mb_y * 16.0f;
             const float u0 = (bx + (float)m->mv_bwd_x * 0.5f) * inv_tex.x;
             const float v0 = (by + (float)m->mv_bwd_y * 0.5f) * inv_tex.y;
-            hacc_sq_rect(&p->hdr_ref_op[frame->bwd_slot & 1u], dx0, dy0, dx1, dy1, 1.0f,
-                         u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y,
-                         HACC_COL_WHITE, HACC_COL_WHITE);
+            sq = pvr_sq_quad(sq, x0 + bx * scale.x, y0 + by * scale.y,
+                             x0 + (bx + 16.0f) * scale.x, y0 + (by + 16.0f) * scale.y,
+                             1.0f, u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y,
+                             HACC_COL_WHITE);
         }
+        sh4der_sqsend_end(sq);
     }
 
     pvr_draw_atlas_blks(&p->hdr_intra_op, frame->intra_blks, frame->intra_blk_count,
@@ -340,23 +356,28 @@ void sh4der_mpeg2_pvr_draw_tr(const sh4der_mpeg2_pvr_t *p,
                                                  shz_invf_fsrra((float)p->tex_h));
         const shz_vec2_t inv_atlas = shz_vec2_init(shz_invf_fsrra((float)SH4DER_MPEG2_ATLAS_W),
                                                    shz_invf_fsrra((float)SH4DER_MPEG2_ATLAS_H));
-        uint32_t i;
+        uint32_t i, n_bidir = 0u;
 
-        /* 1. Bidirectional MBs: +0.5 * bwd */
+        /* 1. Bidirectional MBs: +0.5 * bwd (batched under one header) */
         for (i = 0u; i < frame->mb_count; i++) {
-            const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
-            if ((m->flags & SH4DER_MPEG2_MB_BIDIR) != SH4DER_MPEG2_MB_BIDIR) {
-                continue;
+            if ((frame->mbs[i].flags & SH4DER_MPEG2_MB_BIDIR) == SH4DER_MPEG2_MB_BIDIR) n_bidir++;
+        }
+        if (n_bidir > 0u) {
+            uint32_t sq = sh4der_sqsend_begin();
+            sq = sh4der_sqsend_hdr(sq, &p->hdr_ref_bidir_tr[frame->bwd_slot & 1u]);
+            for (i = 0u; i < frame->mb_count; i++) {
+                const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
+                if ((m->flags & SH4DER_MPEG2_MB_BIDIR) != SH4DER_MPEG2_MB_BIDIR) continue;
+                const float bx = (float)m->mb_x * 16.0f;
+                const float by = (float)m->mb_y * 16.0f;
+                const float u0 = (bx + (float)m->mv_bwd_x * 0.5f) * inv_tex.x;
+                const float v0 = (by + (float)m->mv_bwd_y * 0.5f) * inv_tex.y;
+                sq = pvr_sq_quad(sq, x0 + bx * scale.x, y0 + by * scale.y,
+                                 x0 + (bx + 16.0f) * scale.x, y0 + (by + 16.0f) * scale.y,
+                                 z, u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y,
+                                 HACC_COL_HALF);
             }
-            const float bx = (float)m->mb_x * 16.0f;
-            const float by = (float)m->mb_y * 16.0f;
-            const float u0 = (bx + (float)m->mv_bwd_x * 0.5f) * inv_tex.x;
-            const float v0 = (by + (float)m->mv_bwd_y * 0.5f) * inv_tex.y;
-            hacc_sq_rect(&p->hdr_ref_bidir_tr[frame->bwd_slot & 1u],
-                         x0 + bx * scale.x, y0 + by * scale.y,
-                         x0 + (bx + 16.0f) * scale.x, y0 + (by + 16.0f) * scale.y,
-                         z, u0, v0, u0 + 16.0f * inv_tex.x, v0 + 16.0f * inv_tex.y,
-                         HACC_COL_HALF, HACC_COL_HALF);
+            sh4der_sqsend_end(sq);
         }
         z += HACC_ALU_LAYER_Z_STEP;
 

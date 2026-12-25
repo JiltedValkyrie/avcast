@@ -21,6 +21,8 @@
 #include "dcv_ui_skin.h"
 
 #include <kos.h>
+#include <dc/cdrom.h>
+#include <dc/fs_iso9660.h>
 #include <dc/maple.h>
 #include <dc/maple/controller.h>
 #include <dc/sound/stream.h>
@@ -40,6 +42,12 @@
 #include "sh4der_fault.h"
 #include "hacc/ui/saira_bold_20.h"
 
+#ifdef DCV_FLYCAST_TEST
+KOS_INIT_FLAGS(INIT_DEFAULT & ~INIT_CDROM);
+#else
+KOS_INIT_FLAGS((INIT_DEFAULT & ~INIT_CDROM) | INIT_NO_DCLOAD | INIT_QUIET);
+#endif
+
 #define SCR_W           640.0f
 #define SCR_H           480.0f
 #define VBUF_BYTES      (1024u * 1024u)
@@ -50,6 +58,7 @@
 #define ICONS_BYTES     (DCV_UI_ICONS_W * DCV_UI_ICONS_H * 2u)
 
 #define WAV_BUF_BYTES   32768u
+#define WAV_CACHE_BYTES 131072u
 #define QUIT_MASK       (CONT_START | CONT_A | CONT_B | CONT_X | CONT_Y)
 
 /* Icon indices in dcv_ui_icons_4444 (8x2 grid of 32x32 cells) */
@@ -102,6 +111,10 @@ static uint32_t         g_wav_rate;
 static uint32_t         g_wav_ch;
 static snd_stream_hnd_t g_snd_hnd = SND_STREAM_INVALID;
 static uint8_t          g_wav_buf[WAV_BUF_BYTES] __attribute__((aligned(32)));
+static uint8_t          g_wav_cache[WAV_CACHE_BYTES] __attribute__((aligned(32)));
+static size_t           g_wav_cache_pos;
+static size_t           g_wav_cache_len;
+static uint32_t         g_wav_bytes_left;
 static int              g_audio_active;
 static int              g_volume = 220;
 static sh4der_fault_crumbs_t g_fault_crumbs;
@@ -176,7 +189,7 @@ static const char *audio_short_name(al_output_mode_t m) {
 
 static void upload_ui_textures(void) {
     uint32_t i;
-    void *sq;
+
 
     for (i = 0u; i < HACC_SAIRA20_PACKED_LEN; i++) {
         const uint8_t b = hacc_saira20_a4[i];
@@ -186,17 +199,9 @@ static void upload_ui_textures(void) {
         g_saira_ram[i * 2u + 1u] = (uint16_t)((a1 << 12) | 0x0fffu);
     }
 
-    sq = sq_lock((void *)(PVR_TA_TEX_MEM | ((uintptr_t)g_saira_vram & 0x007fffffu)));
-    shz_sq_memcpy32(sq, g_saira_ram, SAIRA_BYTES);
-    sq_unlock();
-
-    sq = sq_lock((void *)(PVR_TA_TEX_MEM | ((uintptr_t)g_bg_vram & 0x007fffffu)));
-    shz_sq_memcpy32(sq, dcv_ui_bg_565, BG_BYTES);
-    sq_unlock();
-
-    sq = sq_lock((void *)(PVR_TA_TEX_MEM | ((uintptr_t)g_icons_vram & 0x007fffffu)));
-    shz_sq_memcpy32(sq, dcv_ui_icons_4444, ICONS_BYTES);
-    sq_unlock();
+    pvr_txr_load(g_saira_ram, g_saira_vram, SAIRA_BYTES);
+    pvr_txr_load(dcv_ui_bg_565, g_bg_vram, BG_BYTES);
+    pvr_txr_load(dcv_ui_icons_4444, g_icons_vram, ICONS_BYTES);
 }
 
 static void init_ui_headers(void) {
@@ -352,26 +357,55 @@ static inline void draw_saira(float x, float y, float z, float scale, uint32_t c
     draw_saira_pass(x, y, z + 0.02f, scale, col, s);
 }
 
+static inline void draw_saira_plain(float x, float y, float z, float scale, uint32_t col, const char *s) {
+    draw_saira_pass(x, y, z + 0.02f, scale, col, s);
+}
+
 /* ======================================================================== */
-/* AICA WAV Streaming + Audio Lab 3-Mode Spatial DSP                        */
+/* AICA WAV Streaming + 128 KB Read-Ahead Cache + Audio Lab Spatial DSP     */
 /* ======================================================================== */
 
 static void *wav_stream_cb(snd_stream_hnd_t hnd, int req, int *done) {
-    size_t n;
+    size_t want, got = 0u;
     (void)hnd;
-    if (!g_wav_fp) {
+    if (!g_wav_fp || req <= 0) {
         *done = 0;
         return NULL;
     }
-    if ((size_t)req > sizeof(g_wav_buf)) {
-        req = (int)sizeof(g_wav_buf);
+    want = (size_t)req;
+    if (want > sizeof(g_wav_buf)) {
+        want = sizeof(g_wav_buf);
     }
-    n = fread(g_wav_buf, 1u, (size_t)req, g_wav_fp);
-    if (n >= 4u && g_wav_ch == 2u) {
-        dcv_audio_process_i16(&g_audio_dsp, (int16_t *)(void *)g_wav_buf, n >> 2);
+    while (got < want) {
+        size_t avail = g_wav_cache_len - g_wav_cache_pos;
+        if (avail == 0u) {
+            size_t to_read = sizeof(g_wav_cache);
+            if (g_wav_bytes_left == 0u) break;
+            if ((uint32_t)to_read > g_wav_bytes_left) {
+                to_read = (size_t)g_wav_bytes_left;
+            }
+            g_wav_cache_len = fread(g_wav_cache, 1u, to_read, g_wav_fp);
+            g_wav_cache_pos = 0u;
+            if (g_wav_cache_len == 0u) {
+                g_wav_bytes_left = 0u;
+                break;
+            }
+            g_wav_bytes_left -= (uint32_t)g_wav_cache_len;
+            avail = g_wav_cache_len;
+        }
+        {
+            size_t chunk = want - got;
+            if (chunk > avail) chunk = avail;
+            shz_memcpy(g_wav_buf + got, g_wav_cache + g_wav_cache_pos, chunk);
+            g_wav_cache_pos += chunk;
+            got += chunk;
+        }
     }
-    *done = (int)n;
-    return (n > 0u) ? (void *)g_wav_buf : NULL;
+    if (got >= 4u && g_wav_ch == 2u) {
+        dcv_audio_process_i16(&g_audio_dsp, (int16_t *)(void *)g_wav_buf, got >> 2);
+    }
+    *done = (int)got;
+    return (got > 0u) ? (void *)g_wav_buf : NULL;
 }
 
 static void audio_close(void) {
@@ -384,6 +418,9 @@ static void audio_close(void) {
         fclose(g_wav_fp);
         g_wav_fp = NULL;
     }
+    g_wav_cache_pos = 0u;
+    g_wav_cache_len = 0u;
+    g_wav_bytes_left = 0u;
     g_audio_active = 0;
 }
 
@@ -400,6 +437,7 @@ static void audio_open_wav(const char *path, al_output_mode_t audio_mode) {
     if (!path || path[0] == '\0') return;
     g_wav_fp = fopen(path, "rb");
     if (!g_wav_fp) return;
+    setvbuf(g_wav_fp, NULL, _IONBF, 0u);
     if (fread(hdr, 1u, 12u, g_wav_fp) != 12u ||
         hdr[0] != 'R' || hdr[1] != 'I' || hdr[2] != 'F' || hdr[3] != 'F' ||
         hdr[8] != 'W' || hdr[9] != 'A' || hdr[10] != 'V' || hdr[11] != 'E') {
@@ -438,6 +476,9 @@ static void audio_open_wav(const char *path, al_output_mode_t audio_mode) {
         return;
     }
 
+    g_wav_cache_pos = 0u;
+    g_wav_cache_len = 0u;
+    g_wav_bytes_left = g_wav_data_size;
     dcv_audio_init(&g_audio_dsp, g_wav_rate, audio_mode);
     g_snd_hnd = snd_stream_alloc(wav_stream_cb, SND_STREAM_BUFFER_MAX / 4);
     if (g_snd_hnd != SND_STREAM_INVALID) {
@@ -460,6 +501,9 @@ static void audio_seek_ratio(float ratio) {
     ratio = shz_clampf(ratio, 0.0f, 1.0f);
     off = (uint32_t)(ratio * (float)g_wav_data_size) & ~3u;
     fseek(g_wav_fp, (long)(g_wav_data_off + off), SEEK_SET);
+    g_wav_cache_pos = 0u;
+    g_wav_cache_len = 0u;
+    g_wav_bytes_left = (off < g_wav_data_size) ? (g_wav_data_size - off) : 0u;
     dcv_audio_reset(&g_audio_dsp);
 }
 
@@ -530,9 +574,10 @@ static float get_play_ratio(void) {
 }
 
 static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
-                           sh4der_mpeg2_mode_t mode, al_output_mode_t audio_mode,
-                           sh4der_mpeg2_loop_t loop_mode, int paused, int has_frame,
-                           float disp_fps) {
+                           int captured, sh4der_mpeg2_mode_t mode,
+                           al_output_mode_t audio_mode, sh4der_mpeg2_loop_t loop_mode,
+                           int paused, int has_frame, float disp_fps, float avg_dec_ms,
+                           const float mode_fps[SH4DER_MPEG2_MODE_COUNT]) {
     static const float tb_x0[TB_COUNT] = { 22, 76, 142, 202, 258, 314, 364, 416, 486 };
     static const float tb_x1[TB_COUNT] = { 70, 136, 196, 252, 308, 358, 408, 480, 618 };
     static const int tb_ic[7] = { IC_STOP, IC_PLAY, IC_PAUSE, IC_RW, IC_FF, IC_PREV, IC_NEXT };
@@ -563,12 +608,17 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
         sh4der_mpeg2_pvr_draw_tr(&g_pvr, &g_frame, mode, 18.0f, 60.0f, 390.0f, 312.0f);
     }
 
+    if (!has_frame) {
+        draw_saira(60.0f, 170.0f, 11.0f, 0.85f, HACC_COL_WHITE, "Select a track or press Play");
+    }
+
     /* Top bar */
     draw_glass_panel(14.0f, 10.0f, 626.0f, 48.0f, 10.0f, 0xba123486u, 0xc894ceffu, 1);
     draw_icon(IC_LOGO, 38.0f, 29.0f, 28.0f, 10.5f, HACC_COL_WHITE);
     draw_saira(60.0f, 20.0f, 11.0f, 1.0f, HACC_COL_WHITE, "Dreamcast Video Player");
-    snprintf(buf, sizeof(buf), "%d fps  |  %s", (int)(disp_fps + 0.5f), mode_name(mode));
-    draw_saira(612.0f - saira_measure(buf, 0.78f), 22.0f, 11.0f, 0.78f, 0xffe0f0ffu, buf);
+    snprintf(buf, sizeof(buf), "%d fps (%dms) | %s",
+             (int)(disp_fps + 0.5f), (int)(avg_dec_ms + 0.5f), mode_name(mode));
+    draw_saira(612.0f - saira_measure(buf, 0.72f), 22.0f, 11.0f, 0.72f, 0xffe0f0ffu, buf);
 
     /* Video border */
     draw_rect(17.0f, 59.0f, 391.0f, 60.0f, 10.2f, 0xdcaad8ffu);
@@ -597,8 +647,12 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
             draw_icon(IC_PLAY_SM, 419.0f, ry + 10.0f, 14.0f, 10.8f, HACC_COL_WHITE);
         }
         snprintf(buf, sizeof(buf), "%lu. %.18s", (unsigned long)(i + 1u), it->title);
-        draw_saira(429.0f, ry + 3.0f, 11.0f, 0.70f, is_sel ? HACC_COL_WHITE : 0xffd2e4fau, buf);
-        draw_saira(614.0f - saira_measure(dur, 0.68f), ry + 3.0f, 11.0f, 0.68f, 0xffebf6ffu, dur);
+        if (is_sel) {
+            draw_saira(429.0f, ry + 3.0f, 11.0f, 0.70f, HACC_COL_WHITE, buf);
+        } else {
+            draw_saira_plain(429.0f, ry + 3.0f, 11.0f, 0.70f, 0xffd2e4fau, buf);
+        }
+        draw_saira_plain(614.0f - saira_measure(dur, 0.68f), ry + 3.0f, 11.0f, 0.68f, 0xffebf6ffu, dur);
     }
     snprintf(buf, sizeof(buf), "%lu / %lu", (unsigned long)(sel_idx + 1u), (unsigned long)g_pl.count);
     draw_saira(515.0f - saira_measure(buf, 0.78f) * 0.5f, 290.0f, 11.0f, 0.78f, 0xffd7e8ffu, buf);
@@ -626,35 +680,53 @@ static void render_main_ui(uint32_t cur_idx, uint32_t sel_idx, int row, int col,
     /* Transport bar */
     draw_glass_panel(14.0f, 360.0f, 626.0f, 408.0f, 10.0f, 0xb6123486u, 0xc894ceffu, 1);
     for (i = 0u; i < TB_COUNT; i++) {
+        const int is_cap = (captured && row == ROW_TRANSPORT && col == (int)i);
         const int foc = (row == ROW_TRANSPORT && col == (int)i) ||
                         (row != ROW_TRANSPORT && i == (uint32_t)(paused ? TB_PAUSE : TB_PLAY));
-        draw_glass_button(tb_x0[i], 366.0f, tb_x1[i], 402.0f, 10.2f, foc);
+        if (is_cap) {
+            draw_rect(tb_x0[i] - 3.0f, 363.0f, tb_x1[i] + 3.0f, 405.0f, 10.2f, 0x90ffe060u);
+            draw_glass_panel(tb_x0[i], 366.0f, tb_x1[i], 402.0f, 10.25f, 0xe81e58a8u, 0xffffe060u, 1);
+        } else {
+            draw_glass_button(tb_x0[i], 366.0f, tb_x1[i], 402.0f, 10.2f, foc);
+        }
         if (i < 7u) {
             draw_icon(tb_ic[i], (tb_x0[i] + tb_x1[i]) * 0.5f, 384.0f, 22.0f, 10.8f, HACC_COL_WHITE);
         }
     }
-    draw_saira(426.0f, 369.0f, 11.0f, 0.62f, 0xffd2e8ffu, "Vol");
-    snprintf(buf, sizeof(buf), "%d%%", vol_pct);
-    draw_saira(426.0f, 384.0f, 11.0f, 0.72f, HACC_COL_WHITE, buf);
-
-    draw_icon(IC_ARROW_L, 496.0f, 384.0f, 14.0f, 10.8f, HACC_COL_WHITE);
-    draw_icon(IC_ARROW_R, 608.0f, 384.0f, 14.0f, 10.8f, HACC_COL_WHITE);
-    draw_saira(552.0f - saira_measure("Audio:", 0.58f) * 0.5f, 368.0f, 11.0f, 0.58f, 0xffc3e0ffu, "Audio:");
     {
-        const char *an = audio_short_name(audio_mode);
-        draw_saira(552.0f - saira_measure(an, 0.68f) * 0.5f, 382.0f, 11.0f, 0.68f, HACC_COL_WHITE, an);
+        const int vol_cap = (captured && row == ROW_TRANSPORT && col == TB_VOL);
+        const int aud_cap = (captured && row == ROW_TRANSPORT && col == TB_AUDIO);
+        const uint32_t vol_col = vol_cap ? 0xffffe468u : HACC_COL_WHITE;
+        const uint32_t aud_col = aud_cap ? 0xffffe468u : HACC_COL_WHITE;
+        draw_saira_plain(426.0f, 369.0f, 11.0f, 0.62f, vol_cap ? 0xffffe468u : 0xffd2e8ffu,
+                         vol_cap ? "<Vol>" : "Vol");
+        snprintf(buf, sizeof(buf), "%d%%", vol_pct);
+        draw_saira(426.0f, 384.0f, 11.0f, 0.72f, vol_col, buf);
+
+        draw_icon(IC_ARROW_L, 496.0f, 384.0f, 14.0f, 10.8f, aud_col);
+        draw_icon(IC_ARROW_R, 608.0f, 384.0f, 14.0f, 10.8f, aud_col);
+        draw_saira_plain(552.0f - saira_measure(aud_cap ? "L/R Mode" : "Audio:", 0.58f) * 0.5f,
+                         368.0f, 11.0f, 0.58f, aud_cap ? 0xffffe468u : 0xffc3e0ffu,
+                         aud_cap ? "L/R Mode" : "Audio:");
+        {
+            const char *an = audio_short_name(audio_mode);
+            draw_saira(552.0f - saira_measure(an, 0.68f) * 0.5f, 382.0f, 11.0f, 0.68f, aud_col, an);
+        }
     }
 
     /* Bottom info card */
     draw_glass_panel(14.0f, 416.0f, 344.0f, 470.0f, 10.0f, 0xb80e2a70u, 0xc894ceffu, 1);
     draw_saira(26.0f, 421.0f, 11.0f, 0.70f, HACC_COL_WHITE, e->title);
-    snprintf(buf, sizeof(buf), "MPEG-2  %lux%lu  %lu fps  [%s]",
+    snprintf(buf, sizeof(buf), "MPEG-2 %lux%lu | %luHz %s | %s",
              (unsigned long)e->width, (unsigned long)e->height,
-             (unsigned long)e->fps, loop_name(loop_mode));
-    draw_saira(26.0f, 437.0f, 11.0f, 0.60f, 0xffd0e4fcu, buf);
-    snprintf(buf, sizeof(buf), "Audio: %lu Hz Stereo  |  %s",
-             (unsigned long)(g_wav_rate ? g_wav_rate : 44100u), audio_short_name(audio_mode));
-    draw_saira(26.0f, 452.0f, 11.0f, 0.58f, 0xffafdaffu, buf);
+             (unsigned long)(g_wav_rate ? g_wav_rate : 44100u),
+             audio_short_name(audio_mode), loop_name(loop_mode));
+    draw_saira_plain(26.0f, 437.0f, 11.0f, 0.56f, 0xffd0e4fcu, buf);
+    snprintf(buf, sizeof(buf), "FPS  YUV:%d  HACC:%d  POST:%d",
+             (int)(mode_fps[SH4DER_MPEG2_MODE_SH4_YUV] + 0.5f),
+             (int)(mode_fps[SH4DER_MPEG2_MODE_HYBRID_HACC] + 0.5f),
+             (int)(mode_fps[SH4DER_MPEG2_MODE_HYBRID_HACC_POST] + 0.5f));
+    draw_saira_plain(26.0f, 452.0f, 11.0f, 0.58f, 0xffafdaffu, buf);
 
     /* Bottom 4 action buttons */
     for (i = 0u; i < AB_COUNT; i++) {
@@ -838,84 +910,40 @@ static void render_pvr_boot_status(const char *line1, const char *line2) {
 
 int main(void) {
     pvr_init_params_t params = {
-        { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_0 },
-        VBUF_BYTES, 0, 0, 1 /* autosort_disabled = 1 */, OPB_OVERFLOW, 0
+        .opb_sizes = { PVR_BINSIZE_16, 0, PVR_BINSIZE_16, 0, 0 },
+        .vertex_buf_size = VBUF_BYTES,
+        .dma_enabled = 0,
+        .autosort_disabled = 1,
+        .opb_overflow_count = OPB_OVERFLOW
     };
     sh4der_mpeg2_mode_t mode = SH4DER_MPEG2_MODE_SH4_YUV;
     al_output_mode_t audio_mode = AL_OUTPUT_STEREO;
     sh4der_mpeg2_loop_t loop_mode = SH4DER_MPEG2_LOOP_ALL;
     uint32_t cur_idx = 0u, sel_idx = 0u;
-    int row = ROW_TRANSPORT, col = TB_PLAY;
-    int fullscreen = 0, show_hud = 1, paused = 0, has_frame = 0, pre_decoded = 0;
+    int row = ROW_TRANSPORT, col = TB_PLAY, captured = 0;
+    int fullscreen = 0, show_hud = 1, paused = 1, has_frame = 0;
+    int pvr_ready = 0;
+    int disc_ready = 0;
+    int input_ready = 0;
+    int playback_ready = 0;
     uint32_t prev_btn = 0u;
     uint64_t next_frame_us = 0u, last_fps_us = 0u;
     uint32_t fps_frames = 0u, loop_frames = 0u;
     float disp_fps = 25.0f;
-    char msg[96];
+    float avg_dec_ms = 0.0f;
+    float mode_fps[SH4DER_MPEG2_MODE_COUNT] = { 0.0f, 0.0f, 0.0f };
 
-    /* Step 1: Direct VRAM navy boot screen + fault catcher BEFORE pvr_init(). */
-    vid_set_mode(DM_640x480, PM_RGB565);
-    boot_vram_clear(0x0010u);
-    sh4der_fault_init(&g_fault_crumbs);
-    sh4der_fault_stage(&g_fault_crumbs, "boot");
-    boot_log_vram("[1/10] BOOT OK (640x480 RGB565, PVR DMA=OFF)");
 
-    /* Step 2: Audio subsystem. */
-    sh4der_fault_stage(&g_fault_crumbs, "snd_init");
-    boot_log_vram("[2/10] snd_stream_init...");
-    snd_stream_init();
-    dcv_audio_init(&g_audio_dsp, 44100u, audio_mode);
-    boot_log_vram("[2/10] snd_stream_init + audio_dsp OK");
-
-    /* Step 3: MPEG-2 decoder buffers + VLC LUTs. */
-    sh4der_fault_stage(&g_fault_crumbs, "mpeg2_init");
-    boot_log_vram("[3/10] sh4der_mpeg2_init (alloc + VLC LUTs)...");
-    if (sh4der_mpeg2_init(&g_dec) != 0) {
-        boot_halt_vram("ERROR: sh4der_mpeg2_init failed");
-        goto cleanup;
-    }
-    boot_log_vram("[3/10] sh4der_mpeg2_init OK");
-
-    /* Step 4: Playlist manifest from disc. */
-    sh4der_fault_stage(&g_fault_crumbs, "playlist");
-    boot_log_vram("[4/10] Loading /cd/VIDEOS/PLAYLIST.TXT...");
-    if (sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/VIDEOS/PLAYLIST.TXT") != 0 &&
-        sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/videos/playlist.txt") != 0) {
-        sh4der_mpeg2_playlist_init_default(&g_pl);
-    }
-    snprintf(msg, sizeof(msg), "[4/10] Playlist count=%lu, track0=%.24s",
-             (unsigned long)g_pl.count, (g_pl.count > 0u) ? g_pl.items[0].m2v_path : "none");
-    boot_log_vram(msg);
-
-    /* Step 5: Open track 0 M2V & decode frame 0 before handing display to PVR. */
-    sh4der_fault_stage(&g_fault_crumbs, "open_m2v");
-    boot_log_vram("[5/10] Opening track 0 M2V & decoding frame 0...");
-    if (g_pl.count > 0u && sh4der_mpeg2_open_file(&g_dec, g_pl.items[0].m2v_path) == 0) {
-        if (sh4der_mpeg2_decode_next(&g_dec, false, &g_frame) > 0) {
-            pre_decoded = 1;
-            snprintf(msg, sizeof(msg), "[5/10] Frame 0 OK: %lux%lu %lufps",
-                     (unsigned long)g_frame.width, (unsigned long)g_frame.height,
-                     (unsigned long)(g_dec.fps + 0.5f));
-            boot_log_vram(msg);
-        } else {
-            boot_log_vram("[5/10] WARN: frame 0 decode failed");
-            sh4der_mpeg2_close(&g_dec);
-        }
-    } else {
-        boot_log_vram("[5/10] WARN: could not open track 0 M2V");
-    }
-
-    /* Step 6: Brief pause so steps 1-5 are readable on TV before PVR takes scanout. */
-    boot_log_vram("[6/10] Calling pvr_init()...");
-    thd_sleep(500);
-
-    /* Step 7: PVR init, re-arm fault catcher, upload UI textures. */
+    /* KOS already selected the cable and initialised the RGB565 display. */
+    boot_vram_clear(0x045fu);
+    boot_log_vram("Dreamcast Video Player");
+    boot_log_vram("Starting graphics...");
     sh4der_fault_stage(&g_fault_crumbs, "pvr_init");
     if (pvr_init(&params) != 0) {
         boot_halt_vram("ERROR: pvr_init failed");
         goto cleanup;
     }
-    sh4der_fault_init(&g_fault_crumbs);
+    pvr_ready = 1;
     sh4der_pvrx_wait_hook(1);
     pvr_set_bg_color(0.08f, 0.18f, 0.48f);
 
@@ -928,44 +956,31 @@ int main(void) {
     }
     upload_ui_textures();
     init_ui_headers();
-    render_pvr_boot_status("[7/10] PVR init + UI textures OK",
-                           "Initializing MPEG-2 PVR VRAM buffers...");
-    printf("dcv: [7/10] pvr_init + ui_tex ok\n");
-    fflush(stdout);
-
-    /* Step 8: MPEG-2 PVR VRAM buffers + initial YUV upload. */
-    sh4der_fault_stage(&g_fault_crumbs, "pvr_yuv");
-    if (pre_decoded) {
-        if (sh4der_mpeg2_pvr_init(&g_pvr, g_frame.width, g_frame.height) == 0) {
-            sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
-            has_frame = 1;
-            render_pvr_boot_status("[8/10] PVR YUV upload OK",
-                                   "Opening 44.1 kHz WAV audio stream...");
-            printf("dcv: [8/10] pvr_yuv ok\n");
-            fflush(stdout);
-        } else {
-            render_pvr_boot_status("[8/10] WARN: MPEG-2 PVR init failed",
-                                   "Continuing without video...");
-            sh4der_mpeg2_close(&g_dec);
-        }
+    render_pvr_boot_status("Starting disc drive...", "Reading playlist only");
+    cdrom_init();
+    fs_iso9660_init();
+    disc_ready = 1;
+    if (sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/VIDEOS/PLAYLIST.TXT") != 0 &&
+        sh4der_mpeg2_playlist_load_file(&g_pl, "/cd/videos/playlist.txt") != 0) {
+        sh4der_mpeg2_playlist_init_default(&g_pl);
+    }
+    if (g_pl.count == 0u) {
+        sh4der_mpeg2_playlist_init_default(&g_pl);
     }
 
-    /* Step 9: Open 44.1 kHz WAV stream. */
-    sh4der_fault_stage(&g_fault_crumbs, "wav_open");
-    if (has_frame) {
-        audio_open_wav(g_pl.items[cur_idx].wav_path, audio_mode);
+    render_pvr_boot_status("Preparing playback controls...", "Select Play to start video");
+    if (sh4der_mpeg2_init(&g_dec) != 0) {
+        render_pvr_boot_status("Decoder allocation failed", "Playback unavailable");
+        goto cleanup;
     }
-    render_pvr_boot_status("[9/10] Audio stream OK",
-                           "Hooking TA errors & starting player...");
-    printf("dcv: [9/10] wav_open ok has_frame=%d\n", has_frame);
-    fflush(stdout);
-
-    /* Step 10: Hook TA errors strictly after pvr_init and load (see sh4der_pvrx.c). */
-    sh4der_fault_stage(&g_fault_crumbs, "ta_hook");
+    if (snd_stream_init() != 0) {
+        render_pvr_boot_status("Audio setup failed", "Playback unavailable");
+        goto cleanup;
+    }
+    playback_ready = 1;
+    dcv_audio_init(&g_audio_dsp, 44100u, audio_mode);
+    sh4der_fault_init(&g_fault_crumbs);
     sh4der_pvrx_ta_errors_hook(1);
-    printf("dcv: [10/10] entering main loop\n");
-    fflush(stdout);
-
     next_frame_us = timer_us_gettime64();
     last_fps_us = next_frame_us;
 
@@ -981,10 +996,14 @@ int main(void) {
             cont_state_t *st = (cont_state_t *)maple_dev_status(cont);
             if (st) {
                 btn = st->buttons;
-                trig = btn & ~prev_btn;
-                if (st->ltrig > 128) trig |= (1u << 28);
-                if (st->rtrig > 128) trig |= (1u << 29);
+                if (st->ltrig > 128) btn |= (1u << 28);
+                if (st->rtrig > 128) btn |= (1u << 29);
             }
+        }
+        if (input_ready) {
+            trig = btn & ~prev_btn;
+        } else if (cont && maple_dev_status(cont) && btn == 0u && loop_frames > 0u) {
+            input_ready = 1;
         }
         prev_btn = btn;
         sh4der_fault_frame(&g_fault_crumbs, loop_frames, btn, (unsigned)cur_idx, (unsigned)mode);
@@ -996,7 +1015,7 @@ int main(void) {
         if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
 
         /* Global shortcuts */
-        if (trig & CONT_START) paused = !paused;
+        if (has_frame && (trig & CONT_START)) paused = !paused;
         if (trig & CONT_Y)     mode = (sh4der_mpeg2_mode_t)(((int)mode + 1) % SH4DER_MPEG2_MODE_COUNT);
         if (trig & (1u << 28)) {
             cur_idx = (cur_idx == 0u) ? (g_pl.count - 1u) : (cur_idx - 1u);
@@ -1022,71 +1041,84 @@ int main(void) {
             if (trig & CONT_DPAD_LEFT)  seek_delta_pct(-0.025f);
             if (trig & CONT_DPAD_RIGHT) seek_delta_pct(+0.025f);
         } else {
-            if (trig & CONT_X) fullscreen = 1;
-            if (trig & CONT_DPAD_UP) {
-                if (row == ROW_PLAYLIST) {
-                    if (sel_idx > 0u) sel_idx--;
-                } else {
+            if (has_frame && (trig & CONT_X)) { captured = 0; fullscreen = 1; }
+            if (captured && row == ROW_TRANSPORT && (col == TB_VOL || col == TB_AUDIO)) {
+                if (trig & (CONT_A | CONT_B)) {
+                    captured = 0;
+                } else if (trig & CONT_DPAD_UP) {
+                    captured = 0;
                     row--;
-                }
-            }
-            if (trig & CONT_DPAD_DOWN) {
-                if (row == ROW_PLAYLIST && sel_idx + 1u < g_pl.count) {
-                    sel_idx++;
-                } else if (row + 1 < ROW_COUNT) {
+                } else if (trig & CONT_DPAD_DOWN) {
+                    captured = 0;
                     row++;
-                    col = 0;
-                }
-            }
-            if (trig & CONT_DPAD_LEFT) {
-                if (row == ROW_TRANSPORT) {
+                    if (col >= AB_COUNT) col = AB_COUNT - 1;
+                } else if (trig & CONT_DPAD_LEFT) {
                     if (col == TB_VOL) {
                         g_volume = (int)shz_clampf((float)(g_volume - 16), 0.0f, 255.0f);
                         if (g_snd_hnd != SND_STREAM_INVALID) snd_stream_volume(g_snd_hnd, g_volume);
-                    } else if (col == TB_AUDIO) {
-                        audio_mode = dcv_audio_next_mode(audio_mode);
+                    } else {
+                        /* Previous audio mode */
+                        audio_mode = dcv_audio_next_mode(dcv_audio_next_mode(audio_mode));
                         dcv_audio_set_mode(&g_audio_dsp, audio_mode);
-                    } else if (col > 0) {
-                        col--;
                     }
-                } else if (row == ROW_ACTIONS && col > 0) {
-                    col--;
-                }
-            }
-            if (trig & CONT_DPAD_RIGHT) {
-                if (row == ROW_TRANSPORT) {
+                } else if (trig & CONT_DPAD_RIGHT) {
                     if (col == TB_VOL) {
                         g_volume = (int)shz_clampf((float)(g_volume + 16), 0.0f, 255.0f);
                         if (g_snd_hnd != SND_STREAM_INVALID) snd_stream_volume(g_snd_hnd, g_volume);
-                    } else if (col == TB_AUDIO) {
+                    } else {
                         audio_mode = dcv_audio_next_mode(audio_mode);
                         dcv_audio_set_mode(&g_audio_dsp, audio_mode);
-                    } else if (col + 1 < TB_COUNT) {
-                        col++;
                     }
-                } else if (row == ROW_ACTIONS && col + 1 < AB_COUNT) {
-                    col++;
                 }
-            }
-            if (trig & CONT_A) {
-                if (row == ROW_PLAYLIST) {
-                    cur_idx = sel_idx;
-                    open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
-                    paused = 0;
-                } else if (row == ROW_TRANSPORT) {
-                    if (col == TB_STOP)       { seek_delta_pct(-1.0f); paused = 1; }
-                    else if (col == TB_PLAY)  { paused = 0; }
-                    else if (col == TB_PAUSE) { paused = !paused; }
-                    else if (col == TB_RW)    { seek_delta_pct(-0.05f); }
-                    else if (col == TB_FF)    { seek_delta_pct(+0.05f); }
-                    else if (col == TB_PREV)  { cur_idx = (cur_idx == 0u) ? (g_pl.count - 1u) : (cur_idx - 1u); sel_idx = cur_idx; open_playlist_entry(cur_idx, mode, audio_mode, &has_frame); paused = 0; }
-                    else if (col == TB_NEXT)  { cur_idx = (cur_idx + 1u) % g_pl.count; sel_idx = cur_idx; open_playlist_entry(cur_idx, mode, audio_mode, &has_frame); paused = 0; }
-                    else if (col == TB_AUDIO) { audio_mode = dcv_audio_next_mode(audio_mode); dcv_audio_set_mode(&g_audio_dsp, audio_mode); }
-                } else if (row == ROW_ACTIONS) {
-                    if (col == AB_FULL)        fullscreen = 1;
-                    else if (col == AB_MODE)   mode = (sh4der_mpeg2_mode_t)(((int)mode + 1) % SH4DER_MPEG2_MODE_COUNT);
-                    else if (col == AB_CONFIG) loop_mode = (sh4der_mpeg2_loop_t)(((int)loop_mode + 1) % SH4DER_MPEG2_LOOP_COUNT);
-                    else if (col == AB_EXIT)   { sh4der_fault_disarm(); break; }
+            } else {
+                if (trig & CONT_DPAD_UP) {
+                    if (row == ROW_PLAYLIST) {
+                        if (sel_idx > 0u) sel_idx--;
+                    } else {
+                        row--;
+                    }
+                }
+                if (trig & CONT_DPAD_DOWN) {
+                    if (row == ROW_PLAYLIST && sel_idx + 1u < g_pl.count) {
+                        sel_idx++;
+                    } else if (row + 1 < ROW_COUNT) {
+                        row++;
+                        if (row == ROW_ACTIONS && col >= AB_COUNT) col = AB_COUNT - 1;
+                    }
+                }
+                if (trig & CONT_DPAD_LEFT) {
+                    if (row == ROW_TRANSPORT && col > 0) col--;
+                    else if (row == ROW_ACTIONS && col > 0) col--;
+                }
+                if (trig & CONT_DPAD_RIGHT) {
+                    if (row == ROW_TRANSPORT && col + 1 < TB_COUNT) col++;
+                    else if (row == ROW_ACTIONS && col + 1 < AB_COUNT) col++;
+                }
+                if (trig & CONT_A) {
+                    if (row == ROW_PLAYLIST) {
+                        cur_idx = sel_idx;
+                        open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+                        paused = 0;
+                    } else if (row == ROW_TRANSPORT) {
+                        if (col == TB_STOP)       { seek_delta_pct(-1.0f); paused = 1; }
+                        else if (col == TB_PLAY) {
+                            if (!has_frame) {
+                                open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
+                            }
+                            paused = !has_frame;
+                        }
+                        else if (col == TB_PAUSE) { paused = !paused; }
+                        else if (col == TB_RW)    { seek_delta_pct(-0.05f); }
+                        else if (col == TB_FF)    { seek_delta_pct(+0.05f); }
+                        else if (col == TB_PREV)  { cur_idx = (cur_idx == 0u) ? (g_pl.count - 1u) : (cur_idx - 1u); sel_idx = cur_idx; open_playlist_entry(cur_idx, mode, audio_mode, &has_frame); paused = 0; }
+                        else if (col == TB_NEXT)  { cur_idx = (cur_idx + 1u) % g_pl.count; sel_idx = cur_idx; open_playlist_entry(cur_idx, mode, audio_mode, &has_frame); paused = 0; }
+                        else if (col == TB_VOL || col == TB_AUDIO) { captured = 1; }
+                    } else if (row == ROW_ACTIONS) {
+                        if (col == AB_FULL)        fullscreen = has_frame;
+                        else if (col == AB_MODE)   mode = (sh4der_mpeg2_mode_t)(((int)mode + 1) % SH4DER_MPEG2_MODE_COUNT);
+                        else if (col == AB_CONFIG) loop_mode = (sh4der_mpeg2_loop_t)(((int)loop_mode + 1) % SH4DER_MPEG2_LOOP_COUNT);
+                        else if (col == AB_EXIT)   { sh4der_fault_disarm(); break; }
+                    }
                 }
             }
         }
@@ -1094,7 +1126,7 @@ int main(void) {
         /* Decode next frame */
         sh4der_fault_stage(&g_fault_crumbs, "decode");
         now = timer_us_gettime64();
-        if (!paused && now >= next_frame_us) {
+        if (has_frame && !paused && now >= next_frame_us) {
             bool gpu_b = (mode != SH4DER_MPEG2_MODE_SH4_YUV);
             int rc = sh4der_mpeg2_decode_next(&g_dec, gpu_b, &g_frame);
             const float fps = (g_dec.fps > 1.0f) ? g_dec.fps : 25.0f;
@@ -1103,7 +1135,11 @@ int main(void) {
             if (rc > 0) {
                 sh4der_fault_stage(&g_fault_crumbs, "upload");
                 sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_dec, &g_frame);
-                next_frame_us = now + period;
+                avg_dec_ms = avg_dec_ms * 0.85f + ((float)g_frame.decode_us * 0.001f) * 0.15f;
+                next_frame_us += period;
+                if (now > next_frame_us + (uint64_t)period * 2u) {
+                    next_frame_us = now;
+                }
                 fps_frames++;
             } else if (loop_mode == SH4DER_MPEG2_LOOP_ONE) {
                 open_playlist_entry(cur_idx, mode, audio_mode, &has_frame);
@@ -1118,6 +1154,9 @@ int main(void) {
 
         if (now - last_fps_us >= 1000000u) {
             disp_fps = (float)fps_frames;
+            if (!paused && has_frame) {
+                mode_fps[(int)mode] = disp_fps;
+            }
             fps_frames = 0u;
             last_fps_us = now;
         }
@@ -1126,8 +1165,8 @@ int main(void) {
         if (fullscreen && has_frame) {
             render_fullscreen(cur_idx, mode, audio_mode, show_hud, disp_fps);
         } else {
-            render_main_ui(cur_idx, sel_idx, row, col, mode, audio_mode,
-                           loop_mode, paused, has_frame, disp_fps);
+            render_main_ui(cur_idx, sel_idx, row, col, captured, mode, audio_mode,
+                           loop_mode, paused, has_frame, disp_fps, avg_dec_ms, mode_fps);
         }
 
         loop_frames++;
@@ -1165,15 +1204,23 @@ int main(void) {
     }
 
 cleanup:
-    audio_close();
-    snd_stream_shutdown();
+    if (playback_ready) {
+        audio_close();
+        snd_stream_shutdown();
+    }
     sh4der_mpeg2_pvr_free(&g_pvr);
     sh4der_mpeg2_free(&g_dec);
     if (g_saira_vram) { pvr_mem_free(g_saira_vram); g_saira_vram = NULL; }
     if (g_bg_vram)    { pvr_mem_free(g_bg_vram);    g_bg_vram = NULL; }
     if (g_icons_vram) { pvr_mem_free(g_icons_vram); g_icons_vram = NULL; }
-    sh4der_pvrx_ta_errors_hook(0);
-    sh4der_pvrx_wait_hook(0);
-    pvr_shutdown();
+    if (disc_ready) {
+        fs_iso9660_shutdown();
+        cdrom_shutdown();
+    }
+    if (pvr_ready) {
+        sh4der_pvrx_ta_errors_hook(0);
+        sh4der_pvrx_wait_hook(0);
+        pvr_shutdown();
+    }
     return 0;
 }

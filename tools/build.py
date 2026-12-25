@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CFG_PATH = ROOT / "config" / "config.local"
-BUILD_DIR = ROOT / "build"
+BUILD_DIR = ROOT / "build" / "kos-player"
 BUILD_TMP = BUILD_DIR / "tmp"
 
 FORBIDDEN_RE = re.compile(
@@ -179,21 +179,24 @@ def step_dc_elf(cfg: dict) -> None:
         "export LC_ALL=C",
         'case " $KOS_CFLAGS " in *" -m4-single-only "*) echo "ERROR: -m4-single-only"; exit 1;; esac',
         'case " $KOS_CFLAGS " in *" -m4-single "*) ;; *) echo "ERROR: missing -m4-single"; exit 1;; esac',
-        f'kos-cc -O3 -Wall -Wextra -ffast-math -mfsrra -mfsca -fno-math-errno -std=gnu11 '
-        f'-I include -I src/mpeg2 '
-        f'-I "{pvr}/include" '
-        f'-I "{ksma}/include" '
-        f'-isystem "{shz}/include" '
-        f'-I "{hacc}/include" '
-        f'-I "{alab}/src/effects" '
-        f'src/player/dcv_player.c '
-        f'src/mpeg2/sh4der_mpeg2_dec.c '
-        f'src/mpeg2/sh4der_mpeg2_pvr.c '
-        f'src/audio/dcv_audio.c '
-        f'"{pvr}/src/sh4der_pvrx.c" '
-        f'"{shz}/source/sh4/shz_mem_sh4.s" '
-        f'"{shz}/source/sh4/shz_xmtrx_sh4.s" '
-        f'-lm -o "{to_msys(elf)}"',
+        'export KOS_LDFLAGS="-Wl,--gc-sections $KOS_LD_SCRIPT -nostdlib $KOS_LIB_PATHS"',
+        'export KOS_WRAPPERS_VERBOSE=1',
+        'flags=(-O3 -ffast-math -ffp-contract=fast -fno-math-errno '
+        '-freorder-blocks-algorithm=simple -fipa-pta -flto=auto -ffat-lto-objects)',
+        f'objdir="{to_msys(BUILD_TMP)}"',
+        f'includes=(-I include -I src/mpeg2 -I "{pvr}/include" -I "{ksma}/include" '
+        f'-isystem "{shz}/include" -I "{hacc}/include" -I "{alab}/src/effects")',
+        'objects=()',
+        'for src in src/player/dcv_player.c src/mpeg2/sh4der_mpeg2_dec.c '
+        'src/mpeg2/sh4der_mpeg2_pvr.c src/audio/dcv_audio.c '
+        f'"{pvr}/src/sh4der_pvrx.c" "{shz}/source/sh4/shz_mem_sh4.s" '
+        f'"{shz}/source/sh4/shz_xmtrx_sh4.s"; do',
+        '    obj="$objdir/${src##*/}.o"',
+        '    kos-cc "${flags[@]}" -Wextra -std=gnu11 "${includes[@]}" -c "$src" -o "$obj"',
+        '    objects+=("$obj")',
+        'done',
+        'kos-cc "${flags[@]}" "${objects[@]}" -lm -o '
+        f'"{to_msys(elf)}"',
         'export PATH="/opt/toolchains/dc/sh-elf/bin:$PATH"',
         f'ls -la "{to_msys(elf)}"',
         f'sh-elf-readelf -h "{to_msys(elf)}" | grep -E "Class:|Data:|Machine:"',

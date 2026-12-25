@@ -57,7 +57,7 @@
 /* Quantization, scan, and frame-rate tables                                */
 /* ======================================================================== */
 
-static const uint8_t m2_default_intra_quant[64] = {
+static const uint8_t m2_default_intra_quant[64] __attribute__((aligned(8))) = {
      8, 16, 19, 22, 26, 27, 29, 34,
     16, 16, 22, 24, 27, 29, 34, 37,
     19, 22, 26, 27, 29, 34, 34, 38,

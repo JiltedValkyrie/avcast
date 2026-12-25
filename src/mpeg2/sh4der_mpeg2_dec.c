@@ -502,6 +502,7 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
     const uint8_t *qmat = is_intra ? dec->intra_quant : dec->non_intra_quant;
     const int qscale = dec->quant_scale;
     int idx = 0;
+    int ac_nz = 0;
     int sum = 0;
     int i;
 
@@ -533,8 +534,18 @@ static int decode_block(sh4der_mpeg2_dec_t *dec, int comp, int is_intra, int16_t
                 val = (int)(((2u * mag + 1u) * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 5) * sgn;
             }
             qf[pos] = (int16_t)ksma_clamp_i32(val, -2048, 2047);
+            if (pos != 0) ac_nz = 1;
         }
         idx++;
+    }
+
+    /* Fast path for DC-only intra blocks (skip mismatch loop & 8x8 IDCT). */
+    if (is_intra && ac_nz == 0) {
+        const int16_t dc = (int16_t)ksma_clamp_i32((qf[0] + 4) >> 3, -256, 255);
+        for (i = 0; i < 64; i++) {
+            out[i] = dc;
+        }
+        return 0;
     }
 
     /* MPEG-2 mismatch control */
@@ -967,7 +978,7 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
         bool is_intra, is_fwd, is_bwd, has_pat, has_quant;
         int16_t blocks[6][64];
 
-        if (mba_inc < 0) {
+        if (mba_inc <= 0) {
             return;
         }
         if (first_mb) {
@@ -981,6 +992,9 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
             }
         }
         if (!advance_mb_cursor(dec, &mb_x, &mb_y)) {
+            return;
+        }
+        if (mb_x < 0 || (uint32_t)mb_x >= dec->mb_w || mb_y >= dec->mb_h) {
             return;
         }
 
@@ -1013,8 +1027,6 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
         for (b = 0; b < 6; b++) {
             if (cbp & (1 << (5 - b))) {
                 decode_block(dec, b, is_intra ? 1 : 0, blocks[b]);
-            } else {
-                ksma_zero_bytes(blocks[b], sizeof(blocks[b]));
             }
         }
 
@@ -1118,6 +1130,7 @@ int sh4der_mpeg2_open_file(sh4der_mpeg2_dec_t *dec, const char *path) {
     if (!dec->fp) {
         return -1;
     }
+    setvbuf(dec->fp, NULL, _IONBF, 0u);
     fseek(dec->fp, 0, SEEK_END);
     sz = ftell(dec->fp);
     fseek(dec->fp, 0, SEEK_SET);
@@ -1150,6 +1163,7 @@ int sh4der_mpeg2_seek_byte(sh4der_mpeg2_dec_t *dec, uint64_t byte_offset) {
         dec->mem_pos = (size_t)byte_offset;
     } else if (dec->fp) {
         if (dec->file_size > 0u && byte_offset >= dec->file_size) byte_offset = 0u;
+        byte_offset &= ~(uint64_t)2047u; /* 2048-byte CD sector alignment */
         fseek(dec->fp, (long)byte_offset, SEEK_SET);
         dec->buf_file_off = byte_offset;
     } else {
