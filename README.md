@@ -43,7 +43,15 @@ Designed to be readable by humans **and** unambiguous for AI coding agents helpi
 | `AUDIO_LAB_DIR` | Audio Lab | `al_binaural.h` (3-mode spatial cues), `al_pl2.h` (Hilbert matrix surround) |
 | `MKDCDISC` | `mkdcdisc` | Unpadded GDEmu CDI builder (`-N`) |
 
-### 2. Configure Local Paths
+### 2. Clone Dependencies & Configure Local Paths
+
+```bash
+git clone https://github.com/gyrovorbis/sh4zam.git
+git clone -b staging https://github.com/JiltedValkyrie/kosmaths.git
+git clone -b staging https://github.com/JiltedValkyrie/SH4DER-PVR.git
+git clone https://github.com/JiltedValkyrie/HACC.git
+git clone https://github.com/JiltedValkyrie/audio-lab.git
+```
 
 ```bash
 cp config/config.example.cfg config/config.local
