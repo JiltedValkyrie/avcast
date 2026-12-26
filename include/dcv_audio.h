@@ -51,8 +51,8 @@ typedef struct dcv_audio_dsp {
     float             xfeed_gain;
     float             norm_gain;
     float             lpf_alpha;
-    float             ring_l[DCV_AUDIO_RING_SIZE];
-    float             ring_r[DCV_AUDIO_RING_SIZE];
+    float             ring_l[DCV_AUDIO_RING_SIZE] SHZ_ALIGNAS(8);
+    float             ring_r[DCV_AUDIO_RING_SIZE] SHZ_ALIGNAS(8);
     uint32_t          ring_pos;
     float             lpf_l;
     float             lpf_r;

@@ -11,3 +11,5 @@ assets/videos/*.m2v
 assets/videos/*.wav
 assets/videos/*.yuv
 assets/
+videos_in/*
+!videos_in/README.txt

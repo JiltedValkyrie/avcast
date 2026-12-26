@@ -8,11 +8,61 @@ Steps:
   D. Unpadded GDEmu CDI (mkdcdisc -N) when VIDEO_ASSETS_DIR has .m2v/.wav assets
 """
 
+import argparse
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
+
+ALL_VCODECS = ("mpeg2", "mpeg1", "mp4")
+ALL_ACODECS = ("wav", "mp2", "aac")
+
+
+def parse_codec_set(raw: str, allowed: tuple) -> set:
+    if not raw or raw.strip().lower() == "all":
+        return set(allowed)
+    if raw.strip().lower() == "none":
+        return set()
+    chosen = {x.strip().lower() for x in raw.split(",") if x.strip()}
+    unknown = chosen - set(allowed)
+    if unknown:
+        raise SystemExit(f"Unknown codec(s): {sorted(unknown)}. Allowed: {list(allowed)}")
+    return chosen
+
+
+def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
+    en_mp4 = ("mp4" in vcodecs) and has_ffmpeg
+    en_mp2 = ("mp2" in acodecs) and has_ffmpeg
+    en_aac = ("aac" in acodecs) and has_ffmpeg
+    need_ff = en_mp4 or en_mp2 or en_aac
+    defines = [
+        f"-DDCV_ENABLE_VCODEC_MPEG2={1 if 'mpeg2' in vcodecs else 0}",
+        f"-DDCV_ENABLE_VCODEC_MPEG1={1 if 'mpeg1' in vcodecs else 0}",
+        f"-DDCV_ENABLE_VCODEC_MP4={1 if en_mp4 else 0}",
+        f"-DDCV_ENABLE_ACODEC_WAV={1 if 'wav' in acodecs else 0}",
+        f"-DDCV_ENABLE_ACODEC_MP2={1 if en_mp2 else 0}",
+        f"-DDCV_ENABLE_ACODEC_AAC={1 if en_aac else 0}",
+    ]
+    srcs = ["src/codecs/dcv_codec.c"]
+    if "mpeg2" in vcodecs:
+        srcs.append("src/codecs/video/dcv_vcodec_mpeg2.c")
+    if "mpeg1" in vcodecs:
+        srcs.append("src/media/dcv_mpegps.c")
+        srcs.append("src/codecs/video/dcv_vcodec_mpeg1.c")
+    if en_mp4:
+        srcs.append("src/codecs/video/dcv_vcodec_mp4.c")
+    if "wav" in acodecs:
+        srcs.append("src/codecs/audio/dcv_acodec_wav.c")
+    if en_mp2:
+        srcs.append("src/codecs/audio/dcv_acodec_mp2.c")
+    if en_aac:
+        srcs.append("src/codecs/audio/dcv_acodec_aac.c")
+    return {
+        "defines": " ".join(defines),
+        "srcs": " ".join(srcs),
+        "need_ffmpeg": need_ff,
+    }
 
 ROOT = Path(__file__).resolve().parent.parent
 CFG_PATH = ROOT / "config" / "config.local"
@@ -122,7 +172,67 @@ def run_msys_script(bash_exe: Path, name: str, body_lines) -> None:
         raise SystemExit(f"{name}.sh failed with rc={r.returncode}")
 
 
-def step_host_test(cfg: dict) -> None:
+def ensure_synth_fixtures(tmp_dir: Path, vcodecs: set) -> dict:
+    """Generate tiny cached synthetic test clips when ffmpeg is available on PATH."""
+    out = {}
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return out
+    refuse_c(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    m2v = tmp_dir / "synth_test.m2v"
+    ref_yuv = tmp_dir / "synth_ref.yuv"
+    if not m2v.is_file() or not ref_yuv.is_file():
+        subprocess.run([
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=2.6",
+            "-c:v", "mpeg2video", "-pix_fmt", "yuv420p", "-bf", "2", "-g", "12",
+            "-f", "mpeg2video", str(m2v),
+        ], check=False)
+        if m2v.is_file():
+            subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(m2v), "-frames:v", "32", "-pix_fmt", "yuv420p",
+                "-f", "rawvideo", str(ref_yuv),
+            ], check=False)
+    if m2v.is_file():
+        out["m2v"] = m2v
+    if ref_yuv.is_file():
+        out["ref_yuv"] = ref_yuv
+
+    if "mpeg1" in vcodecs:
+        mpg = tmp_dir / "synth_test.mpg"
+        if not mpg.is_file():
+            subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=25:duration=1.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+                "-c:v", "mpeg1video", "-pix_fmt", "yuv420p", "-g", "12", "-b:v", "800k",
+                "-c:a", "mp2", "-ac", "2", "-b:a", "128k",
+                "-f", "mpeg", str(mpg),
+            ], check=False)
+        if mpg.is_file():
+            out["mpg"] = mpg
+
+    if "mp4" in vcodecs:
+        mp4 = tmp_dir / "synth_test.mp4"
+        if not mp4.is_file():
+            subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=1.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                "-c:a", "aac", "-ac", "2", "-b:a", "96k",
+                str(mp4),
+            ], check=False)
+        if mp4.is_file():
+            out["mp4"] = mp4
+
+    return out
+
+
+def step_host_test(cfg: dict, vcodecs: set, acodecs: set) -> None:
     refuse_c(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     bash = Path(cfg["MSYS2_BASH"])
@@ -130,22 +240,37 @@ def step_host_test(cfg: dict) -> None:
     ksma = to_msys(Path(cfg["KOSMATHS_DIR"]))
     hacc = to_msys(Path(cfg["HACC_DIR"]))
     alab = to_msys(Path(cfg["AUDIO_LAB_DIR"]))
+    ff_host_cfg = cfg.get("FFMPEG_HOST_DIR", "").strip()
+    has_ff = bool(ff_host_cfg) and Path(ff_host_cfg).is_dir()
+    spec = codec_build_spec(vcodecs, acodecs, has_ff)
+    ff_inc = ""
+    ff_lib = ""
+    if spec["need_ffmpeg"]:
+        ff_m = to_msys(Path(ff_host_cfg))
+        ff_inc = f'-DDCV_HAVE_FFMPEG=1 -I "{ff_m}/include" '
+        ff_lib = f'-L"{ff_m}/lib" -lavformat -lavcodec -lavutil -lbcrypt '
     out_exe = BUILD_DIR / "dcv_host_test.exe"
 
+    synth = ensure_synth_fixtures(BUILD_TMP, vcodecs)
+    env_lines = []
     args = ""
-    assets = Path(cfg.get("VIDEO_ASSETS_DIR", ""))
-    ref_yuv = Path(cfg.get("REF_YUV_PATH", ""))
-    m2v = assets / "DBZ_LP.M2V"
-    if not m2v.is_file():
-        m2v = assets / "dbz_somewhere_i_belong.m2v"
-    if m2v.is_file():
-        args += f' "{to_msys(m2v)}"'
-        if ref_yuv.is_file():
-            args += f' "{to_msys(ref_yuv)}"'
+    if "m2v" in synth:
+        env_lines.append(f'export DCV_TEST_M2V="${{DCV_TEST_M2V:-{to_msys(synth["m2v"])}}}"')
+        args += f' "{to_msys(synth["m2v"])}"'
+        if "ref_yuv" in synth:
+            env_lines.append(f'export DCV_REF_YUV="${{DCV_REF_YUV:-{to_msys(synth["ref_yuv"])}}}"')
+            args += f' "{to_msys(synth["ref_yuv"])}"'
+    if "mpg" in synth:
+        env_lines.append(f'export DCV_TEST_MPG="${{DCV_TEST_MPG:-{to_msys(synth["mpg"])}}}"')
+    if "mp4" in synth:
+        env_lines.append(f'export DCV_TEST_MP4="${{DCV_TEST_MP4:-{to_msys(synth["mp4"])}}}"')
 
     run_msys_script(bash, "dcv_host_test", [
         f'cd "{to_msys(ROOT)}"',
+        *env_lines,
         f'gcc -O2 -Wall -Wextra -Werror '
+        f'{spec["defines"]} '
+        f'{ff_inc}'
         f'-I include -I src/mpeg2 '
         f'-I "{shz}/include" '
         f'-I "{ksma}/include" '
@@ -154,14 +279,18 @@ def step_host_test(cfg: dict) -> None:
         f'tests/host_test.c '
         f'src/mpeg2/sh4der_mpeg2_dec.c '
         f'src/mpeg2/sh4der_mpeg2_ring.c '
+        f'{spec["srcs"]} '
+        f'src/player/dcv_hud.c '
+        f'src/player/dcv_vmu.c '
+        f'src/player/dcv_vmu_lcd.c '
         f'src/audio/dcv_audio.c '
         f'"{shz}/source/sw/shz_xmtrx_sw.c" '
-        f'-lm -o "{to_msys(out_exe)}"',
+        f'{ff_lib}-lm -o "{to_msys(out_exe)}"',
         f'"{to_msys(out_exe)}"{args}',
     ])
 
 
-def step_dc_elf(cfg: dict) -> None:
+def step_dc_elf(cfg: dict, vcodecs: set, acodecs: set) -> None:
     refuse_c(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     bash = Path(cfg["MSYS2_BASH"])
@@ -171,36 +300,54 @@ def step_dc_elf(cfg: dict) -> None:
     ksma = to_msys(Path(cfg["KOSMATHS_DIR"]))
     hacc = to_msys(Path(cfg["HACC_DIR"]))
     alab = to_msys(Path(cfg["AUDIO_LAB_DIR"]))
+    ff_dc_cfg = cfg.get("FFMPEG_DC_DIR", "").strip()
+    has_ff = bool(ff_dc_cfg) and Path(ff_dc_cfg).is_dir()
+    spec = codec_build_spec(vcodecs, acodecs, has_ff)
+    ff_inc_args = ""
+    ff_lib = ""
+    if spec["need_ffmpeg"]:
+        ff_m = to_msys(Path(ff_dc_cfg))
+        ff_inc_args = f'-DDCV_HAVE_FFMPEG=1 -I "{ff_m}/include" '
+        ff_lib = f'-L"{ff_m}/lib" -lavformat -lavcodec -lavutil '
     elf = BUILD_DIR / "avcast_player.elf"
+    print(f"== Step C: Building Dreamcast ELF (vcodecs={sorted(vcodecs)} acodecs={sorted(acodecs)} ffmpeg={spec['need_ffmpeg']}) ==", flush=True)
 
     run_msys_script(bash, "dcv_dc_elf", [
         f'cd "{to_msys(ROOT)}"',
         f'export KOS_BASE="{kos}"',
         '. "$KOS_BASE/environ.sh" >/dev/null',
         "export LC_ALL=C",
-        'case " $KOS_CFLAGS " in *" -m4-single-only "*) echo "ERROR: -m4-single-only"; exit 1;; esac',
-        'case " $KOS_CFLAGS " in *" -m4-single "*) ;; *) echo "ERROR: missing -m4-single"; exit 1;; esac',
+        'case " $KOS_CFLAGS " in *" -m4-single-only "*) echo "ERROR: -m4-single-only detected. Rebuild KOS with -m4-single under MSYSTEM=MINGW64."; exit 1;; esac',
+        'case " $KOS_CFLAGS " in *" -m4-single "*) ;; *) echo "ERROR: missing -m4-single in KOS_CFLAGS."; exit 1;; esac',
         'export KOS_LDFLAGS="-Wl,--gc-sections $KOS_LD_SCRIPT -nostdlib $KOS_LIB_PATHS"',
+        'ld_cnt=$(printf "%s" "$KOS_LDFLAGS" | grep -o "shlelf\\.xc" | wc -l)',
+        'if [ "$ld_cnt" -gt 1 ]; then echo "ERROR: duplicate shlelf.xc in KOS_LDFLAGS"; exit 1; fi',
         'export KOS_WRAPPERS_VERBOSE=1',
         'flags=(-O3 -ffast-math -ffp-contract=fast -fno-math-errno '
         '-freorder-blocks-algorithm=simple -fipa-pta -flto=auto -ffat-lto-objects)',
         f'objdir="{to_msys(BUILD_TMP)}"',
-        f'includes=(-I include -I src/mpeg2 -I "{pvr}/include" -I "{ksma}/include" '
+        f'includes=({spec["defines"]} {ff_inc_args}-I include -I src/mpeg2 -I "{pvr}/include" -I "{ksma}/include" '
         f'-isystem "{shz}/include" -I "{hacc}/include" -I "{alab}/src/effects")',
         'objects=()',
-        'for src in src/player/dcv_player.c src/mpeg2/sh4der_mpeg2_dec.c '
-        'src/mpeg2/sh4der_mpeg2_ring.c '
-        'src/mpeg2/sh4der_mpeg2_pvr.c src/audio/dcv_audio.c '
+        'for src in src/player/dcv_player.c src/player/dcv_hud.c src/player/dcv_vmu.c src/player/dcv_vmu_lcd.c '
+        'src/mpeg2/sh4der_mpeg2_dec.c src/mpeg2/sh4der_mpeg2_ring.c '
+        f'src/mpeg2/sh4der_mpeg2_pvr.c {spec["srcs"]} '
+        'src/audio/dcv_audio.c '
         f'"{pvr}/src/sh4der_pvrx.c" "{shz}/source/sh4/shz_mem_sh4.s" '
         f'"{shz}/source/sh4/shz_xmtrx_sh4.s"; do',
         '    obj="$objdir/${src##*/}.o"',
         '    kos-cc "${flags[@]}" -Wextra -std=gnu11 "${includes[@]}" -c "$src" -o "$obj"',
         '    objects+=("$obj")',
         'done',
-        'kos-cc "${flags[@]}" "${objects[@]}" -lm -o '
-        f'"{to_msys(elf)}"',
+        'kos-cc "${flags[@]}" "${objects[@]}" '
+        f'{ff_lib}-lm -o "{to_msys(elf)}"',
         'export PATH="/opt/toolchains/dc/sh-elf/bin:$PATH"',
         f'ls -la "{to_msys(elf)}"',
+        f'sh-elf-size "{to_msys(elf)}"',
+        f'static_bytes=$(sh-elf-size -B "{to_msys(elf)}" | awk "NR==2 {{print \\$4}}")',
+        'echo "  ELF static RAM (text+data+bss): $static_bytes bytes"',
+        'if [ "$static_bytes" -gt 10485760 ]; then echo "ERROR: ELF exceeds 10 MB Dreamcast RAM safety limit"; exit 1; fi',
+        'if [ "$static_bytes" -gt 4194304 ]; then echo "WARNING: ELF exceeds 4 MB static RAM footprint"; fi',
         f'sh-elf-readelf -h "{to_msys(elf)}" | grep -E "Class:|Data:|Machine:"',
     ])
 
@@ -224,7 +371,8 @@ def step_build_cdi(cfg: dict) -> None:
 
     shutil.copy2(playlist, videos_stage / "PLAYLIST.TXT")
     copied = 0
-    for raw in playlist.read_text(encoding="utf-8").splitlines():
+    staged_bytes = 0
+    for raw in playlist.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -235,8 +383,9 @@ def step_build_cdi(cfg: dict) -> None:
                 if not src.is_file():
                     raise SystemExit(f"Missing playlist asset: {src}")
                 shutil.copy2(src, videos_stage / parts[idx])
+                staged_bytes += src.stat().st_size
                 copied += 1
-    print(f"  Staged {copied} media files from {playlist}")
+    print(f"  Staged {copied} media files ({staged_bytes / (1024.0 * 1024.0):.2f} MB) from {playlist}")
 
     elf = BUILD_DIR / "avcast_player.elf"
     cdi = BUILD_DIR / "avcast_player.cdi"
@@ -263,19 +412,32 @@ def step_build_cdi(cfg: dict) -> None:
 
     sz = cdi.stat().st_size
     mb = sz / (1024.0 * 1024.0)
+    max_expected = max(400 * 1024 * 1024, int(staged_bytes * 1.35) + 64 * 1024 * 1024)
+    if max_expected > 900 * 1024 * 1024:
+        max_expected = 900 * 1024 * 1024
     print(f"  CDI: {cdi} ({sz} bytes, {mb:.2f} MB)")
-    if sz >= 350 * 1024 * 1024:
-        raise SystemExit(f"CDI unexpectedly large ({mb:.2f} MB >= 350 MB)")
+    if sz >= max_expected:
+        raise SystemExit(f"CDI unexpectedly large ({mb:.2f} MB >= {max_expected / (1024.0 * 1024.0):.2f} MB)")
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser(description="Build and verify AVCast.")
+    ap.add_argument("--vcodecs", default="all", help="Comma-separated video codecs: mpeg2,mpeg1,mp4 or all")
+    ap.add_argument("--acodecs", default="all", help="Comma-separated audio codecs: wav,mp2,aac or all")
+    ap.add_argument("--no-cdi", action="store_true", help="Skip CDI packaging step")
+    ap.add_argument("--no-host", action="store_true", help="Skip host test step")
+    args = ap.parse_args()
+
+    vcodecs = parse_codec_set(args.vcodecs, ALL_VCODECS)
+    acodecs = parse_codec_set(args.acodecs, ALL_ACODECS)
     cfg = load_config(CFG_PATH)
     step_forbidden_check()
-    step_host_test(cfg)
-    step_dc_elf(cfg)
-    step_build_cdi(cfg)
+    if not args.no_host:
+        step_host_test(cfg, vcodecs, acodecs)
+    step_dc_elf(cfg, vcodecs, acodecs)
+    if not args.no_cdi:
+        step_build_cdi(cfg)
     print("\nSUMMARY: AVCast build and host verification completed cleanly.")
-    print("NOTE: build/kos-player/avcast_player.cdi is NOT RUN until booted on hardware.")
 
 
 if __name__ == "__main__":

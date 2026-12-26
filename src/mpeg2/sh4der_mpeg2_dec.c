@@ -1,15 +1,15 @@
 /*
-   SH4DER-PVR: sh4der_mpeg2 - Hybrid SH-4 / PVR2 + HACC MPEG-2 Video Layer
+   SH4DER-PVR: sh4der_mpeg2 - SH-4 / PVR2 MPEG-2 Video Layer
 
    sh4der_mpeg2_dec.c
    Copyright (c) 2026 Jilted Valkyrie
    See LICENSE.
-   Needs: SH4ZAM
+   Needs: SH4ZAM, KOSMOS Maths
 */
 
 /** \file    sh4der_mpeg2_dec.c
     \brief   Progressive ISO/IEC 13818-2 (MPEG-2 Main Profile) decoder built on
-             SH4ZAM, KOSMOS Maths (ksma_idct8x8, ksma_block2d, ksma_fill), and HACC.
+             SH4ZAM and KOSMOS Maths (ksma_idct8x8_int32, ksma_block2d, ksma_fill).
 
     Zero forbidden calls: no sq_cpy, memcpy, memmove, memset, pvr_prim, or <math.h>.
 */
@@ -84,17 +84,19 @@ static void m2_str_copy(char *dst, size_t cap, const char *src) {
 /* ======================================================================== */
 
 static inline ksma_yuv420_t dec_ref_yuv(const sh4der_mpeg2_dec_t *dec, uint8_t slot) {
-    return ksma_yuv420_make(dec->ref_y[slot], dec->ref_cb[slot], dec->ref_cr[slot],
-                            dec->coded_w, dec->coded_h);
+    const uint32_t w = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+    const uint32_t h = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
+    return ksma_yuv420_make(dec->ref_y[slot], dec->ref_cb[slot], dec->ref_cr[slot], w, h);
 }
 
 static inline ksma_yuv420_t dec_b_yuv(const sh4der_mpeg2_dec_t *dec) {
-    return ksma_yuv420_make(dec->b_y, dec->b_cb, dec->b_cr,
-                            dec->coded_w, dec->coded_h);
+    const uint32_t w = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+    const uint32_t h = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
+    return ksma_yuv420_make(dec->b_y, dec->b_cb, dec->b_cr, w, h);
 }
 
 void sh4der_mpeg2_idct_8x8(const int16_t in[64], int16_t out[64]) {
-    ksma_idct8x8(in, out);
+    ksma_idct8x8_int32(in, out);
 }
 
 /* ======================================================================== */
@@ -103,6 +105,16 @@ void sh4der_mpeg2_idct_8x8(const int16_t in[64], int16_t out[64]) {
 
 static void bs_refill(sh4der_mpeg2_dec_t *dec) {
     while (dec->bit_cnt <= 56) {
+        if (dec->bit_cnt <= 32 && dec->bs_pos + 4u <= dec->bs_len && (dec->bs_pos & 3u) == 0u) {
+            const uint32_t w = ksma_bswap32(*(const shz_alias_uint32_t *)(dec->bs_buf + dec->bs_pos));
+            dec->bit_buf |= ((uint64_t)w) << (32 - dec->bit_cnt);
+            dec->bs_pos += 4u;
+            dec->bit_cnt += 32;
+            if (dec->bs_pos + 32u < dec->bs_len) {
+                SHZ_PREFETCH(dec->bs_buf + dec->bs_pos + 32u);
+            }
+            continue;
+        }
         if (dec->bs_pos >= dec->bs_len) {
             if (dec->mem) {
                 if (dec->mem_pos >= dec->mem_size) {
@@ -118,10 +130,28 @@ static void bs_refill(sh4der_mpeg2_dec_t *dec) {
                 dec->mem_pos += avail;
                 dec->bs_len = avail;
                 dec->bs_pos = 0u;
+            } else if (dec->read_cb) {
+                dec->buf_file_off += (uint64_t)dec->bs_len;
+                dec->bs_len = dec->read_cb(dec->read_ctx, dec->bs_buf, SH4DER_MPEG2_BS_BUF_BYTES);
+                dec->bs_pos = 0u;
+                if (dec->bs_len == 0u) {
+                    dec->eof = 1;
+                    break;
+                }
             } else if (dec->fp) {
                 long cur = ftell(dec->fp);
+                uint64_t io_t0 = 0ull;
                 dec->buf_file_off = (cur >= 0) ? (uint64_t)cur : 0u;
+#ifdef _arch_dreamcast
+                io_t0 = timer_us_gettime64();
+#endif
                 dec->bs_len = fread(dec->bs_buf, 1u, SH4DER_MPEG2_BS_BUF_BYTES, dec->fp);
+#ifdef _arch_dreamcast
+                dec->prof_io_us += (timer_us_gettime64() - io_t0);
+#else
+                (void)io_t0;
+#endif
+                dec->prof_io_bytes += (uint64_t)dec->bs_len;
                 dec->bs_pos = 0u;
                 if (dec->bs_len == 0u) {
                     dec->eof = 1;
@@ -496,9 +526,127 @@ static int decode_motion_vec(sh4der_mpeg2_dec_t *dec, int s, int t, int *mv_out)
     return 0;
 }
 
+static void bs_skip_ac_coeffs(sh4der_mpeg2_dec_t *dec) {
+    for (;;) {
+        const uint32_t v = bs_peek(dec, 16);
+        int i;
+
+        if ((v >> 14) == 0x2u) { /* EOB: 10 */
+            bs_flush(dec, 2);
+            return;
+        }
+        if ((v >> 10) == 0x01u) { /* Escape: 000001 */
+            bs_flush(dec, 12); /* 6 esc + 6 run */
+            if (dec->is_mpeg2) {
+                bs_flush(dec, 12);
+            } else {
+                const int level = (int)bs_get(dec, 8);
+                if (level == 0 || level == 128) bs_flush(dec, 8);
+            }
+            continue;
+        }
+        {
+            const uint8_t len = g_lut_b14[v >> 8].len;
+            if (len != 0u) {
+                bs_flush(dec, len + 1u); /* code + sign bit */
+                continue;
+            }
+        }
+        for (i = 23; m2_b14_tbl[i].len != 0; i++) {
+            const uint32_t shift = (uint32_t)(16 - m2_b14_tbl[i].len);
+            if ((v >> shift) == m2_b14_tbl[i].code) {
+                bs_flush(dec, m2_b14_tbl[i].len + 1u);
+                break;
+            }
+        }
+        if (m2_b14_tbl[i].len == 0) {
+            return;
+        }
+    }
+}
+
 static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
                            int skip_mode, int16_t out[64]) {
     /* skip_mode: 0=full, 1=DC-only (skip AC IDCT), 2=parse-only (zero out) */
+    if (dec->downscale_shift == 2u) {
+        /* 4-register zero-memset quarter-scale path for 1080p -> 480x270. */
+        const uint8_t *scan = m2_scan[dec->alternate_scan ? 1 : 0];
+        const uint8_t *qmat = is_intra ? dec->intra_quant : dec->non_intra_quant;
+        const int qscale = dec->quant_scale;
+        int32_t q0 = 0, q1 = 0, q8 = 0, q9 = 0;
+        int idx = 0;
+
+        if (is_intra) {
+            const int dc_sz = (comp < 4) ? decode_dc_size_lum(dec) : decode_dc_size_chr(dec);
+            const int dc_diff = decode_dc_diff(dec, dc_sz);
+            const int cc = (comp < 4) ? 0 : (comp == 4 ? 1 : 2);
+            const int dc_mult = 1 << (3 - dec->intra_dc_precision);
+            dec->dc_pred[cc] += dc_diff;
+            q0 = dec->dc_pred[cc] * dc_mult;
+            idx = 1;
+        }
+        if (skip_mode == 2) {
+            bs_skip_ac_coeffs(dec);
+            return 0;
+        }
+        if (skip_mode == 1) {
+            if (!is_intra) {
+                int run = 0, level = 0;
+                if (decode_dct_rl(dec, true, &run, &level)) {
+                    if (run == 0) {
+                        const int sgn = (level > 0) ? 1 : -1;
+                        const uint32_t mag = (uint32_t)((level > 0) ? level : -level);
+                        int val = (int)(((2u * mag + 1u) * (uint32_t)qmat[0] * (uint32_t)qscale) >> 5) * sgn;
+                        if (!dec->is_mpeg2 && (val & 1) == 0 && val != 0) val += (val > 0) ? -1 : 1;
+                        q0 = ksma_clamp_i32(val, -2048, 2047);
+                    }
+                    bs_skip_ac_coeffs(dec);
+                }
+            } else {
+                bs_skip_ac_coeffs(dec);
+            }
+            {
+                const int16_t dc = (int16_t)ksma_clamp_i32((q0 + 4) >> 3, -256, 255);
+                out[0] = dc; out[4] = dc; out[32] = dc; out[36] = dc;
+            }
+            return 0;
+        }
+        /* skip_mode == 0: keep only zigzag indices feeding {0, 1, 8, 9}, skip the rest fast. */
+        while (idx <= 4) {
+            int run = 0, level = 0;
+            if (!decode_dct_rl(dec, (!is_intra && idx == 0), &run, &level)) {
+                ksma_idct2x2_q4_regs(q0, q1, q8, q9, out);
+                return 0;
+            }
+            idx += run;
+            if (idx <= 4) {
+                const int pos = scan[idx];
+                if (pos == 0 || pos == 1 || pos == 8 || pos == 9) {
+                    const int sgn = (level > 0) ? 1 : -1;
+                    const uint32_t mag = (uint32_t)((level > 0) ? level : -level);
+                    int val;
+                    if (is_intra) {
+                        val = (int)((mag * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 4) * sgn;
+                    } else {
+                        val = (int)(((2u * mag + 1u) * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 5) * sgn;
+                    }
+                    if (!dec->is_mpeg2 && (val & 1) == 0 && val != 0) {
+                        val += (val > 0) ? -1 : 1;
+                    }
+                    val = ksma_clamp_i32(val, -2048, 2047);
+                    if (pos == 0) q0 = val;
+                    else if (pos == 1) q1 = val;
+                    else if (pos == 8) q8 = val;
+                    else q9 = val;
+                }
+            }
+            idx++;
+        }
+        bs_skip_ac_coeffs(dec);
+        ksma_idct2x2_q4_regs(q0, q1, q8, q9, out);
+        return 0;
+    }
+
     int16_t qf[64] __attribute__((aligned(8)));
     const uint8_t *scan = m2_scan[dec->alternate_scan ? 1 : 0];
     const uint8_t *qmat = is_intra ? dec->intra_quant : dec->non_intra_quant;
@@ -515,7 +663,7 @@ static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
         const int cc = (comp < 4) ? 0 : (comp == 4 ? 1 : 2);
         const int dc_mult = 1 << (3 - dec->intra_dc_precision);
         dec->dc_pred[cc] += dc_diff;
-        qf[0] = (int16_t)(dec->dc_pred[cc] * dc_mult);
+        qf[0] = (int16_t)ksma_clamp_i32(dec->dc_pred[cc] * dc_mult, -2048, 2047);
         idx = 1;
     }
 
@@ -534,6 +682,9 @@ static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
                 val = (int)((mag * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 4) * sgn;
             } else {
                 val = (int)(((2u * mag + 1u) * (uint32_t)qmat[pos] * (uint32_t)qscale) >> 5) * sgn;
+            }
+            if (!dec->is_mpeg2 && (val & 1) == 0 && val != 0) {
+                val += (val > 0) ? -1 : 1;
             }
             qf[pos] = (int16_t)ksma_clamp_i32(val, -2048, 2047);
             if (pos != 0) ac_nz = 1;
@@ -565,127 +716,8 @@ static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
         }
     }
 
-    ksma_idct8x8(qf, out);
+    ksma_idct8x8_int32(qf, out);
     return 0;
-}
-
-/* ======================================================================== */
-/* Hybrid GPU B-frame residual atlas packing                                */
-/* ======================================================================== */
-
-static void pack_gpu_residual_luma_8x8(sh4der_mpeg2_dec_t *dec,
-                                       uint32_t dst_x, uint32_t dst_y,
-                                       const int16_t dy[64],
-                                       int32_t thresh, bool allow_neg) {
-    int32_t max_pos = 0;
-    int32_t max_neg = 0;
-    uint32_t i;
-
-    for (i = 0u; i < 64u; i++) {
-        const int32_t v = dy[i];
-        if (v > max_pos) max_pos = v;
-        else if (-v > max_neg) max_neg = -v;
-    }
-
-    if (max_pos > thresh && dec->pos_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
-        const uint8_t sh = ksma_block_exp_shift(max_pos);
-        const uint32_t idx = dec->pos_blk_count++;
-        const uint32_t bx = (idx % SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        const uint32_t by = (idx / SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        uint32_t y, x;
-        for (y = 0u; y < 8u; y++) {
-            uint16_t *row = dec->pos_atlas_565 + (by + y) * SH4DER_MPEG2_ATLAS_W + bx;
-            for (x = 0u; x < 8u; x++) {
-                const int32_t s = dy[y * 8u + x];
-                const uint32_t v = (s > 0) ? (uint32_t)ksma_clamp_u8(s << sh) : 0u;
-                row[x] = ksma_rgb565_pack(v, v, v);
-            }
-        }
-        dec->pos_blks[idx].dst_x = (uint16_t)dst_x;
-        dec->pos_blks[idx].dst_y = (uint16_t)dst_y;
-        dec->pos_blks[idx].atlas_idx = (uint16_t)idx;
-        dec->pos_blks[idx].exp_shift = sh;
-        dec->pos_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_POS;
-    }
-
-    if (allow_neg && max_neg > thresh && dec->neg_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
-        const uint8_t sh = ksma_block_exp_shift(max_neg);
-        const uint32_t idx = dec->neg_blk_count++;
-        const uint32_t bx = (idx % SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        const uint32_t by = (idx / SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        uint32_t y, x;
-        for (y = 0u; y < 8u; y++) {
-            uint16_t *row = dec->neg_atlas_565 + (by + y) * SH4DER_MPEG2_ATLAS_W + bx;
-            for (x = 0u; x < 8u; x++) {
-                const int32_t s = dy[y * 8u + x];
-                const uint32_t v = (s < 0) ? (uint32_t)ksma_clamp_u8((-s) << sh) : 0u;
-                row[x] = ksma_rgb565_pack(v, v, v);
-            }
-        }
-        dec->neg_blks[idx].dst_x = (uint16_t)dst_x;
-        dec->neg_blks[idx].dst_y = (uint16_t)dst_y;
-        dec->neg_blks[idx].atlas_idx = (uint16_t)idx;
-        dec->neg_blks[idx].exp_shift = sh;
-        dec->neg_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_NEG;
-    }
-}
-
-static void pack_gpu_residual_8x8(sh4der_mpeg2_dec_t *dec,
-                                  uint32_t dst_x, uint32_t dst_y,
-                                  const int16_t dr_i[64],
-                                  const int16_t dg_i[64],
-                                  const int16_t db_i[64],
-                                  int32_t thresh, bool allow_neg) {
-    int32_t max_pos = 0;
-    int32_t max_neg = 0;
-    uint32_t i;
-
-    for (i = 0u; i < 64u; i++) {
-        if (dr_i[i] > max_pos) max_pos = dr_i[i];
-        if (dg_i[i] > max_pos) max_pos = dg_i[i];
-        if (db_i[i] > max_pos) max_pos = db_i[i];
-        if (-dr_i[i] > max_neg) max_neg = -dr_i[i];
-        if (-dg_i[i] > max_neg) max_neg = -dg_i[i];
-        if (-db_i[i] > max_neg) max_neg = -db_i[i];
-    }
-
-    if (max_pos > thresh && dec->pos_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
-        const uint8_t sh = ksma_block_exp_shift(max_pos);
-        const uint32_t idx = dec->pos_blk_count++;
-        uint8_t pr[64], pg[64], pb[64];
-
-        for (i = 0u; i < 64u; i++) {
-            pr[i] = dr_i[i] > 0 ? ksma_clamp_u8(dr_i[i] << sh) : 0u;
-            pg[i] = dg_i[i] > 0 ? ksma_clamp_u8(dg_i[i] << sh) : 0u;
-            pb[i] = db_i[i] > 0 ? ksma_clamp_u8(db_i[i] << sh) : 0u;
-        }
-        ksma_rgb565_pack_block8x8(dec->pos_atlas_565, SH4DER_MPEG2_ATLAS_W,
-                                  SH4DER_MPEG2_ATLAS_COLS, idx, pr, pg, pb);
-        dec->pos_blks[idx].dst_x = (uint16_t)dst_x;
-        dec->pos_blks[idx].dst_y = (uint16_t)dst_y;
-        dec->pos_blks[idx].atlas_idx = (uint16_t)idx;
-        dec->pos_blks[idx].exp_shift = sh;
-        dec->pos_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_POS;
-    }
-
-    if (allow_neg && max_neg > thresh && dec->neg_blk_count < SH4DER_MPEG2_ATLAS_MAX_BLKS) {
-        const uint8_t sh = ksma_block_exp_shift(max_neg);
-        const uint32_t idx = dec->neg_blk_count++;
-        uint8_t nr[64], ng[64], nb[64];
-
-        for (i = 0u; i < 64u; i++) {
-            nr[i] = dr_i[i] < 0 ? ksma_clamp_u8((-dr_i[i]) << sh) : 0u;
-            ng[i] = dg_i[i] < 0 ? ksma_clamp_u8((-dg_i[i]) << sh) : 0u;
-            nb[i] = db_i[i] < 0 ? ksma_clamp_u8((-db_i[i]) << sh) : 0u;
-        }
-        ksma_rgb565_pack_block8x8(dec->neg_atlas_565, SH4DER_MPEG2_ATLAS_W,
-                                  SH4DER_MPEG2_ATLAS_COLS, idx, nr, ng, nb);
-        dec->neg_blks[idx].dst_x = (uint16_t)dst_x;
-        dec->neg_blks[idx].dst_y = (uint16_t)dst_y;
-        dec->neg_blks[idx].atlas_idx = (uint16_t)idx;
-        dec->neg_blks[idx].exp_shift = sh;
-        dec->neg_blks[idx].sign_mask = SH4DER_MPEG2_SIGN_NEG;
-    }
 }
 
 /* ======================================================================== */
@@ -721,9 +753,18 @@ static int parse_sequence_header(sh4der_mpeg2_dec_t *dec) {
         ksma_fill_bytes(dec->non_intra_quant, M2_DEFAULT_NON_INTRA_Q, 64u);
     }
 
-    if (w == 0u || h == 0u || w > SH4DER_MPEG2_MAX_W || h > SH4DER_MPEG2_MAX_H) {
+    if (w == 0u || h == 0u || w > SH4DER_MPEG2_MAX_SRC_W || h > SH4DER_MPEG2_MAX_SRC_H) {
         return -1;
     }
+
+    /* Reset MPEG-1 defaults (overridden if extension_start_code follows). */
+    dec->is_mpeg2 = 0;
+    dec->frame_pred_frame_dct = 1;
+    dec->picture_structure = 3;
+    dec->intra_dc_precision = 0;
+    dec->q_scale_type = 0;
+    dec->intra_vlc_format = 0;
+    dec->alternate_scan = 0;
 
     dec->width = w;
     dec->height = h;
@@ -731,6 +772,21 @@ static int parse_sequence_header(sh4der_mpeg2_dec_t *dec) {
     dec->mb_h = (h + 15u) >> 4;
     dec->coded_w = dec->mb_w * 16u;
     dec->coded_h = dec->mb_h * 16u;
+    if (w > SH4DER_MPEG2_MAX_W || h > SH4DER_MPEG2_MAX_H) {
+        dec->downscale_shift = 2u; /* 1/4 scale: e.g. 1920x1080 -> 480x270 (coded 480x272) */
+        dec->out_w = (w + 3u) >> 2;
+        dec->out_h = (h + 3u) >> 2;
+        dec->out_coded_w = ((dec->mb_w * 4u) + 15u) & ~15u;
+        dec->out_coded_h = ((dec->mb_h * 4u) + 15u) & ~15u;
+        if (dec->out_coded_w > SH4DER_MPEG2_MAX_W) dec->out_coded_w = SH4DER_MPEG2_MAX_W;
+        if (dec->out_coded_h > SH4DER_MPEG2_MAX_H) dec->out_coded_h = SH4DER_MPEG2_MAX_H;
+    } else {
+        dec->downscale_shift = 0u;
+        dec->out_w = w;
+        dec->out_h = h;
+        dec->out_coded_w = dec->coded_w;
+        dec->out_coded_h = dec->coded_h;
+    }
     dec->frame_rate_code = frc & 15u;
     dec->fps = m2_frame_rates[dec->frame_rate_code];
     dec->seq_valid = 1;
@@ -778,7 +834,7 @@ static void parse_picture_header(sh4der_mpeg2_dec_t *dec) {
     dec->cur_pic_type = (uint8_t)bs_get(dec, 3);
     bs_skip(dec, 16); /* vbv_delay */
     if (dec->cur_pic_type == SH4DER_MPEG2_PIC_P || dec->cur_pic_type == SH4DER_MPEG2_PIC_B) {
-        (void)bs_get_bit(dec); /* full_pel_fwd */
+        dec->full_pel_fwd = (uint8_t)bs_get_bit(dec);
         const int f_code_fwd = (int)bs_get(dec, 3);
         if (!dec->is_mpeg2) {
             dec->f_code[0][0] = f_code_fwd;
@@ -786,7 +842,7 @@ static void parse_picture_header(sh4der_mpeg2_dec_t *dec) {
         }
     }
     if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B) {
-        (void)bs_get_bit(dec); /* full_pel_bwd */
+        dec->full_pel_bwd = (uint8_t)bs_get_bit(dec);
         const int f_code_bwd = (int)bs_get(dec, 3);
         if (!dec->is_mpeg2) {
             dec->f_code[1][0] = f_code_bwd;
@@ -817,22 +873,6 @@ static inline void update_quant_scale(sh4der_mpeg2_dec_t *dec, uint32_t q_code) 
     dec->quant_scale = dec->q_scale_type
         ? (int)m2_non_linear_qscale[q_code]
         : (int)(q_code << 1);
-}
-
-static void record_gpu_mb(sh4der_mpeg2_dec_t *dec, uint32_t mb_x, uint32_t mb_y,
-                          uint8_t flags) {
-    if (dec->mb_count >= SH4DER_MPEG2_MAX_MB) {
-        return;
-    }
-    sh4der_mpeg2_mb_t *m = &dec->mbs[dec->mb_count++];
-    m->mb_x = (uint8_t)mb_x;
-    m->mb_y = (uint8_t)mb_y;
-    m->flags = flags;
-    m->pad = 0u;
-    m->mv_fwd_x = (int16_t)dec->pmv[0][0][0];
-    m->mv_fwd_y = (int16_t)dec->pmv[0][0][1];
-    m->mv_bwd_x = (int16_t)dec->pmv[0][1][0];
-    m->mv_bwd_y = (int16_t)dec->pmv[0][1][1];
 }
 
 static int decode_mba_increment(sh4der_mpeg2_dec_t *dec) {
@@ -868,9 +908,13 @@ static bool advance_mb_cursor(const sh4der_mpeg2_dec_t *dec, int32_t *mb_x, uint
 }
 
 static void decode_skipped_mb(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
-                              uint32_t mb_x, uint32_t mb_y, uint8_t prev_flags,
-                              bool gpu_b) {
+                              uint32_t mb_x, uint32_t mb_y, uint8_t prev_flags) {
     reset_dc_pred(dec);
+
+    if (dec->downscale_shift == 2u && dec->q4_ops && dec->q4_ops->skip_mb) {
+        dec->q4_ops->skip_mb(dec, dst, mb_x, mb_y, prev_flags);
+        return;
+    }
 
     if (dec->cur_pic_type == SH4DER_MPEG2_PIC_P) {
         reset_pmv(dec);
@@ -882,10 +926,6 @@ static void decode_skipped_mb(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
     }
 
     if (dec->cur_pic_type != SH4DER_MPEG2_PIC_B) {
-        return;
-    }
-    if (gpu_b) {
-        record_gpu_mb(dec, mb_x, mb_y, (uint8_t)(prev_flags & SH4DER_MPEG2_MB_BIDIR));
         return;
     }
 
@@ -942,63 +982,15 @@ static uint8_t decode_mb_mvs(sh4der_mpeg2_dec_t *dec, uint32_t mbt,
                      (is_bwd ? SH4DER_MPEG2_MB_BWD : 0u));
 }
 
-static void emit_mb_gpu_b(sh4der_mpeg2_dec_t *dec, uint32_t mb_x, uint32_t mb_y,
-                          uint8_t flags, bool is_intra, int cbp,
-                          const int16_t blocks[6][64]) {
-    uint32_t yb;
-
-    record_gpu_mb(dec, mb_x, mb_y,
-                  (uint8_t)(flags | (cbp ? SH4DER_MPEG2_MB_CODED : 0u)));
-
-    if (is_intra) {
-        for (yb = 0u; yb < 4u; yb++) {
-            uint8_t r8[64], g8[64], b8[64];
-            uint32_t aidx;
-            if (dec->intra_blk_count >= SH4DER_MPEG2_INTRA_MAX_BLKS) break;
-            ksma_yuv420_intra_to_rgb8_8x8(blocks[yb], blocks[4], blocks[5], yb, r8, g8, b8);
-            aidx = dec->intra_blk_count++;
-            ksma_rgb565_pack_block8x8(dec->intra_atlas_565, SH4DER_MPEG2_INTRA_W,
-                                      SH4DER_MPEG2_INTRA_COLS, aidx, r8, g8, b8);
-            dec->intra_blks[aidx].dst_x = (uint16_t)(mb_x * 16u + (yb & 1u) * 8u);
-            dec->intra_blks[aidx].dst_y = (uint16_t)(mb_y * 16u + (yb >> 1) * 8u);
-            dec->intra_blks[aidx].atlas_idx = (uint16_t)aidx;
-            dec->intra_blks[aidx].exp_shift = 0u;
-            dec->intra_blks[aidx].sign_mask = 0u;
-        }
-        return;
-    }
-
-    if (cbp == 0) {
-        return;
-    }
-    const int32_t res_thresh = (dec->b_quality == SH4DER_MPEG2_Q_MED) ? 8 :
-                               (dec->b_quality >= SH4DER_MPEG2_Q_FAST) ? 16 : 0;
-    const bool allow_neg = (dec->b_quality < SH4DER_MPEG2_Q_FAST);
-    for (yb = 0u; yb < 4u; yb++) {
-        const bool coded_y = (cbp & (1 << (5 - (int)yb))) != 0;
-        const bool coded_u = (cbp & M2_CBP_U) != 0;
-        const bool coded_v = (cbp & M2_CBP_V) != 0;
-
-        if (!coded_y && !coded_u && !coded_v) continue;
-        if (!coded_u && !coded_v) {
-            pack_gpu_residual_luma_8x8(dec, mb_x * 16u + (yb & 1u) * 8u,
-                                       mb_y * 16u + (yb >> 1) * 8u,
-                                       blocks[yb], res_thresh, allow_neg);
-        } else {
-            int16_t dr[64], dg[64], db[64];
-            ksma_yuv420_res_to_rgb_i16_8x8(blocks[yb], blocks[4], blocks[5], yb,
-                                            coded_y, coded_u, coded_v, dr, dg, db);
-            pack_gpu_residual_8x8(dec, mb_x * 16u + (yb & 1u) * 8u,
-                                  mb_y * 16u + (yb >> 1) * 8u,
-                                  dr, dg, db, res_thresh, allow_neg);
-        }
-    }
-}
-
 static void emit_mb_sw_yuv(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
                            uint32_t mb_x, uint32_t mb_y,
                            bool is_intra, bool is_fwd, bool is_bwd, int cbp,
                            const int16_t blocks[6][64]) {
+    if (dec->downscale_shift == 2u && dec->q4_ops && dec->q4_ops->emit_mb) {
+        dec->q4_ops->emit_mb(dec, dst, mb_x, mb_y, is_intra, is_fwd, is_bwd, cbp, blocks);
+        return;
+    }
+
     const int lx = (int)mb_x * 16;
     const int ly = (int)mb_y * 16;
     const int cx = (int)mb_x * 8;
@@ -1034,7 +1026,7 @@ static void emit_mb_sw_yuv(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
 }
 
 static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
-                         const ksma_yuv420_t *dst, bool gpu_b) {
+                         const ksma_yuv420_t *dst) {
     uint32_t mb_y = (uint32_t)(start_code - 1u);
     int32_t mb_x = -1;
     uint8_t prev_flags = 0u;
@@ -1063,7 +1055,7 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
             int s;
             for (s = 1; s < mba_inc; s++) {
                 if (!advance_mb_cursor(dec, &mb_x, &mb_y)) return;
-                decode_skipped_mb(dec, dst, (uint32_t)mb_x, mb_y, prev_flags, gpu_b);
+                decode_skipped_mb(dec, dst, (uint32_t)mb_x, mb_y, prev_flags);
             }
         }
         if (!advance_mb_cursor(dec, &mb_x, &mb_y)) {
@@ -1102,7 +1094,10 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
         for (b = 0; b < 6; b++) {
             if (cbp & (1 << (5 - b))) {
                 int skip_mode = 0;
-                if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B && !is_intra) {
+                if (dec->downscale_shift == 2u) {
+                    if (b >= 4 && !is_intra && dec->b_quality >= SH4DER_MPEG2_Q_FAST) skip_mode = 2;
+                    else if (dec->b_quality >= SH4DER_MPEG2_Q_MED) skip_mode = 1;
+                } else if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B && !is_intra) {
                     if (b >= 4 && dec->b_quality >= SH4DER_MPEG2_Q_MED) skip_mode = 2;
                     else if (dec->b_quality >= SH4DER_MPEG2_Q_FAST) skip_mode = 1;
                 }
@@ -1113,11 +1108,7 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
             }
         }
 
-        if (gpu_b) {
-            emit_mb_gpu_b(dec, (uint32_t)mb_x, mb_y, prev_flags, is_intra, cbp, blocks);
-        } else {
-            emit_mb_sw_yuv(dec, dst, (uint32_t)mb_x, mb_y, is_intra, is_fwd, is_bwd, cbp, blocks);
-        }
+        emit_mb_sw_yuv(dec, dst, (uint32_t)mb_x, mb_y, is_intra, is_fwd, is_bwd, cbp, blocks);
     }
 }
 
@@ -1126,10 +1117,8 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
 /* ======================================================================== */
 
 int sh4der_mpeg2_init(sh4der_mpeg2_dec_t *dec) {
-    const size_t luma_sz  = (size_t)SH4DER_MPEG2_MAX_W * SH4DER_MPEG2_MAX_H;
-    const size_t chr_sz   = luma_sz >> 2;
-    const size_t atlas_sz = (size_t)SH4DER_MPEG2_ATLAS_W * SH4DER_MPEG2_ATLAS_H * 2u;
-    const size_t intra_sz = (size_t)SH4DER_MPEG2_INTRA_W * SH4DER_MPEG2_INTRA_H * 2u;
+    const size_t luma_sz = (size_t)SH4DER_MPEG2_MAX_W * SH4DER_MPEG2_MAX_H;
+    const size_t chr_sz  = luma_sz >> 2;
     int i;
 
     init_vlc_luts();
@@ -1150,18 +1139,13 @@ int sh4der_mpeg2_init(sh4der_mpeg2_dec_t *dec) {
     dec->b_y  = (uint8_t *)m2_alloc_aligned32(luma_sz);
     dec->b_cb = (uint8_t *)m2_alloc_aligned32(chr_sz);
     dec->b_cr = (uint8_t *)m2_alloc_aligned32(chr_sz);
-    dec->pos_atlas_565   = (uint16_t *)m2_alloc_aligned32(atlas_sz);
-    dec->neg_atlas_565   = (uint16_t *)m2_alloc_aligned32(atlas_sz);
-    dec->intra_atlas_565 = (uint16_t *)m2_alloc_aligned32(intra_sz);
 
-    if (!dec->b_y || !dec->b_cb || !dec->b_cr ||
-        !dec->pos_atlas_565 || !dec->neg_atlas_565 || !dec->intra_atlas_565) {
+    if (!dec->b_y || !dec->b_cb || !dec->b_cr) {
         sh4der_mpeg2_free(dec);
         return -1;
     }
 
     dec->fps = 25.0f;
-    dec->allocated = 1;
     return 0;
 }
 
@@ -1173,6 +1157,8 @@ void sh4der_mpeg2_close(sh4der_mpeg2_dec_t *dec) {
     dec->mem = NULL;
     dec->mem_size = 0u;
     dec->mem_pos = 0u;
+    dec->read_cb = NULL;
+    dec->read_ctx = NULL;
     dec->bs_len = 0u;
     dec->bs_pos = 0u;
     dec->bit_buf = 0u;
@@ -1183,7 +1169,6 @@ void sh4der_mpeg2_close(sh4der_mpeg2_dec_t *dec) {
     dec->pending_ref = 0u;
     dec->flushed_eof = 0u;
     dec->display_index = 0u;
-    dec->decode_index = 0u;
 }
 
 void sh4der_mpeg2_free(sh4der_mpeg2_dec_t *dec) {
@@ -1198,12 +1183,7 @@ void sh4der_mpeg2_free(sh4der_mpeg2_dec_t *dec) {
     m2_free_aligned32(dec->b_y);
     m2_free_aligned32(dec->b_cb);
     m2_free_aligned32(dec->b_cr);
-    m2_free_aligned32(dec->pos_atlas_565);
-    m2_free_aligned32(dec->neg_atlas_565);
-    m2_free_aligned32(dec->intra_atlas_565);
     dec->b_y = dec->b_cb = dec->b_cr = NULL;
-    dec->pos_atlas_565 = dec->neg_atlas_565 = dec->intra_atlas_565 = NULL;
-    dec->allocated = 0;
 }
 
 int sh4der_mpeg2_open_file(sh4der_mpeg2_dec_t *dec, const char *path) {
@@ -1233,6 +1213,22 @@ int sh4der_mpeg2_open_mem(sh4der_mpeg2_dec_t *dec, const uint8_t *data, size_t s
     dec->mem_size = size;
     dec->file_size = (uint64_t)size;
     dec->seq_valid = 0;
+    dec->ref_uid[0] = 0u;
+    dec->ref_uid[1] = 0u;
+    return 0;
+}
+
+int sh4der_mpeg2_open_cb(sh4der_mpeg2_dec_t *dec, sh4der_mpeg2_read_cb_t cb,
+                         void *ctx, uint64_t total_size) {
+    sh4der_mpeg2_close(dec);
+    if (!cb) {
+        return -1;
+    }
+    dec->read_cb = cb;
+    dec->read_ctx = ctx;
+    dec->file_size = total_size;
+    dec->seq_valid = 0;
+    dec->buf_file_off = 0u;
     dec->ref_uid[0] = 0u;
     dec->ref_uid[1] = 0u;
     return 0;
@@ -1273,11 +1269,15 @@ int sh4der_mpeg2_seek_byte(sh4der_mpeg2_dec_t *dec, uint64_t byte_offset) {
 static void fill_ref_frame_out(const sh4der_mpeg2_dec_t *dec, uint8_t slot,
                                uint8_t ptype, uint32_t dec_us,
                                sh4der_mpeg2_frame_t *out) {
+    const uint32_t ow = dec->out_w ? dec->out_w : dec->width;
+    const uint32_t oh = dec->out_h ? dec->out_h : dec->height;
+    const uint32_t ocw = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+    const uint32_t och = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
     KSMA_ZERO_OBJECT(out);
-    out->width = dec->width;
-    out->height = dec->height;
-    out->mb_w = dec->mb_w;
-    out->mb_h = dec->mb_h;
+    out->width = ow;
+    out->height = oh;
+    out->mb_w = ocw >> 4;
+    out->mb_h = och >> 4;
     out->pic_type = ptype;
     out->ref_slot = slot;
     out->ref_uid = dec->ref_uid[slot];
@@ -1288,41 +1288,24 @@ static void fill_ref_frame_out(const sh4der_mpeg2_dec_t *dec, uint8_t slot,
     out->decode_us = dec_us;
 }
 
-static void fill_b_frame_out(sh4der_mpeg2_dec_t *dec, bool use_gpu_b,
+static void fill_b_frame_out(sh4der_mpeg2_dec_t *dec,
                              uint32_t dec_us, sh4der_mpeg2_frame_t *out) {
+    const uint32_t ow = dec->out_w ? dec->out_w : dec->width;
+    const uint32_t oh = dec->out_h ? dec->out_h : dec->height;
+    const uint32_t ocw = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+    const uint32_t och = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
     KSMA_ZERO_OBJECT(out);
-    out->width = dec->width;
-    out->height = dec->height;
-    out->mb_w = dec->mb_w;
-    out->mb_h = dec->mb_h;
+    out->width = ow;
+    out->height = oh;
+    out->mb_w = ocw >> 4;
+    out->mb_h = och >> 4;
     out->pic_type = SH4DER_MPEG2_PIC_B;
     out->frame_index = dec->display_index++;
     out->decode_us = dec_us;
     out->stream_byte_off = sh4der_mpeg2_tell_byte(dec);
-
-    if (!use_gpu_b) {
-        out->y = dec->b_y;
-        out->cb = dec->b_cb;
-        out->cr = dec->b_cr;
-        return;
-    }
-
-    out->is_gpu_bframe = 1u;
-    out->fwd_slot = dec->fwd_slot;
-    out->bwd_slot = dec->bwd_slot;
-    out->fwd_ref_uid = dec->ref_uid[dec->fwd_slot];
-    out->bwd_ref_uid = dec->ref_uid[dec->bwd_slot];
-    out->mb_count = dec->mb_count;
-    out->mbs = dec->mbs;
-    out->pos_blk_count = dec->pos_blk_count;
-    out->neg_blk_count = dec->neg_blk_count;
-    out->pos_blks = dec->pos_blks;
-    out->neg_blks = dec->neg_blks;
-    out->pos_atlas_565 = dec->pos_atlas_565;
-    out->neg_atlas_565 = dec->neg_atlas_565;
-    out->intra_blk_count = dec->intra_blk_count;
-    out->intra_blks = dec->intra_blks;
-    out->intra_atlas_565 = dec->intra_atlas_565;
+    out->y = dec->b_y;
+    out->cb = dec->b_cb;
+    out->cr = dec->b_cr;
 }
 
 static int flush_pending_ref(sh4der_mpeg2_dec_t *dec, uint32_t t0,
@@ -1338,17 +1321,11 @@ static int flush_pending_ref(sh4der_mpeg2_dec_t *dec, uint32_t t0,
 }
 
 static ksma_yuv420_t prepare_picture_target(sh4der_mpeg2_dec_t *dec,
-                                            bool is_ref, bool use_gpu_b,
+                                            bool is_ref,
                                             bool *emit_pending,
                                             uint8_t *emit_slot,
                                             uint8_t *emit_type) {
     if (!is_ref) {
-        if (use_gpu_b) {
-            dec->mb_count = 0u;
-            dec->pos_blk_count = 0u;
-            dec->neg_blk_count = 0u;
-            dec->intra_blk_count = 0u;
-        }
         return dec_b_yuv(dec);
     }
 
@@ -1377,7 +1354,6 @@ static ksma_yuv420_t prepare_picture_target(sh4der_mpeg2_dec_t *dec,
 }
 
 int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
-                             bool gpu_bframe_mode,
                              sh4der_mpeg2_frame_t *out_frame) {
     const uint32_t t0 = m2_now_us();
 
@@ -1422,20 +1398,17 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
         {
             const bool is_ref = (dec->cur_pic_type == SH4DER_MPEG2_PIC_I ||
                                  dec->cur_pic_type == SH4DER_MPEG2_PIC_P);
-            const bool use_gpu_b = (dec->cur_pic_type == SH4DER_MPEG2_PIC_B && gpu_bframe_mode);
             bool emit_pending = false;
             uint8_t emit_slot = 0u;
             uint8_t emit_type = 0u;
             const ksma_yuv420_t dst = prepare_picture_target(
-                dec, is_ref, use_gpu_b, &emit_pending, &emit_slot, &emit_type);
+                dec, is_ref, &emit_pending, &emit_slot, &emit_type);
 
             while (slice_code >= M2_SC_SLICE_MIN && slice_code <= M2_SC_SLICE_MAX) {
-                decode_slice(dec, (uint8_t)slice_code, &dst, use_gpu_b);
+                decode_slice(dec, (uint8_t)slice_code, &dst);
                 slice_code = peek_next_slice_code(dec);
             }
-            dec->decode_index++;
             if (is_ref) {
-                dec->ref_gen[dec->bwd_slot]++;
                 dec->next_ref_uid++;
                 if (dec->next_ref_uid == 0u) {
                     dec->next_ref_uid = 1u;
@@ -1444,7 +1417,7 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
             }
 
             if (!is_ref) {
-                fill_b_frame_out(dec, use_gpu_b, m2_now_us() - t0, out_frame);
+                fill_b_frame_out(dec, m2_now_us() - t0, out_frame);
                 return 1;
             }
             if (emit_pending) {
@@ -1473,169 +1446,6 @@ void sh4der_mpeg2_pack_yuv420_mb_row(uint8_t *dst_mb,
                                                (uint8_t *)cr_plane,
                                                mb_w * 16u, mb_h * 16u);
     ksma_yuv420_pack_pvr_mb_row(dst_mb, dst_mb_w, &src, mb_w, mb_y);
-}
-
-/* ======================================================================== */
-/* Portable HACC B-frame reference model (host verification)                */
-/* ======================================================================== */
-
-static void hacc_sample_yuv_rgb(const ksma_yuv420_t *img, int x, int y,
-                                uint32_t *r_o, uint32_t *g_o, uint32_t *b_o) {
-    const int cx = ksma_clamp_i32(x, 0, (int)img->y.width - 1);
-    const int cy = ksma_clamp_i32(y, 0, (int)img->y.height - 1);
-    const uint8_t yv = img->y.data[(uint32_t)cy * img->y.stride + (uint32_t)cx];
-    const int8_t u_s = (int8_t)((int32_t)img->cb.data[(uint32_t)(cy >> 1) * img->cb.stride + (uint32_t)(cx >> 1)] - HACC_YUV_CHROMA_ZERO);
-    const int8_t v_s = (int8_t)((int32_t)img->cr.data[(uint32_t)(cy >> 1) * img->cr.stride + (uint32_t)(cx >> 1)] - HACC_YUV_CHROMA_ZERO);
-    uint8_t r, g, b;
-
-    hacc_yuv_ref_rgb(yv, u_s, v_s, &r, &g, &b);
-    *r_o = r;
-    *g_o = g;
-    *b_o = b;
-}
-
-static void hacc_sample_ref_halfpel(const ksma_yuv420_t *img, int x0, int y0,
-                                    int mv_x, int mv_y,
-                                    uint32_t *r_o, uint32_t *g_o, uint32_t *b_o) {
-    const int ix = x0 + (mv_x >> 1);
-    const int iy = y0 + (mv_y >> 1);
-    const int hx = mv_x & 1;
-    const int hy = mv_y & 1;
-    uint32_t r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
-
-    hacc_sample_yuv_rgb(img, ix, iy, &r00, &g00, &b00);
-    if (!hx && !hy) {
-        *r_o = r00; *g_o = g00; *b_o = b00;
-        return;
-    }
-    hacc_sample_yuv_rgb(img, ix + hx, iy,      &r10, &g10, &b10);
-    hacc_sample_yuv_rgb(img, ix,      iy + hy, &r01, &g01, &b01);
-    hacc_sample_yuv_rgb(img, ix + hx, iy + hy, &r11, &g11, &b11);
-    *r_o = (r00 + r10 + r01 + r11 + 2u) >> 2;
-    *g_o = (g00 + g10 + g01 + g11 + 2u) >> 2;
-    *b_o = (b00 + b10 + b01 + b11 + 2u) >> 2;
-}
-
-static void hacc_ref_draw_base_mbs(const sh4der_mpeg2_dec_t *dec,
-                                   const sh4der_mpeg2_frame_t *frame,
-                                   uint8_t *out_rgb) {
-    const ksma_yuv420_t fwd = ksma_yuv420_make(
-        (uint8_t *)(frame->fwd_y ? frame->fwd_y : dec->ref_y[frame->fwd_slot]),
-        (uint8_t *)(frame->fwd_cb ? frame->fwd_cb : dec->ref_cb[frame->fwd_slot]),
-        (uint8_t *)(frame->fwd_cr ? frame->fwd_cr : dec->ref_cr[frame->fwd_slot]),
-        dec->coded_w, dec->coded_h);
-    const ksma_yuv420_t bwd = ksma_yuv420_make(
-        (uint8_t *)(frame->bwd_y ? frame->bwd_y : dec->ref_y[frame->bwd_slot]),
-        (uint8_t *)(frame->bwd_cb ? frame->bwd_cb : dec->ref_cb[frame->bwd_slot]),
-        (uint8_t *)(frame->bwd_cr ? frame->bwd_cr : dec->ref_cr[frame->bwd_slot]),
-        dec->coded_w, dec->coded_h);
-    const uint32_t w = frame->width;
-    const uint32_t h = frame->height;
-    uint32_t i, y, x;
-
-    for (i = 0u; i < frame->mb_count; i++) {
-        const sh4der_mpeg2_mb_t *m = &frame->mbs[i];
-        const bool is_fwd = (m->flags & SH4DER_MPEG2_MB_FWD) != 0u;
-        const bool is_bwd = (m->flags & SH4DER_MPEG2_MB_BWD) != 0u;
-        const bool bidir = is_fwd && is_bwd;
-        const uint32_t bx = (uint32_t)m->mb_x * 16u;
-        const uint32_t by = (uint32_t)m->mb_y * 16u;
-
-        for (y = 0u; y < 16u && by + y < h; y++) {
-            const uint32_t py = by + y;
-            for (x = 0u; x < 16u && bx + x < w; x++) {
-                const uint32_t px = bx + x;
-                uint32_t r = 0u, g = 0u, b = 0u;
-                uint8_t *dst = out_rgb + (py * w + px) * 3u;
-
-                if (is_fwd) {
-                    uint32_t fr, fg, fb;
-                    hacc_sample_ref_halfpel(&fwd, (int)px, (int)py, m->mv_fwd_x, m->mv_fwd_y, &fr, &fg, &fb);
-                    r = bidir ? ((fr * 128u) >> 8) : fr;
-                    g = bidir ? ((fg * 128u) >> 8) : fg;
-                    b = bidir ? ((fb * 128u) >> 8) : fb;
-                }
-                if (is_bwd) {
-                    uint32_t br, bg, bb;
-                    hacc_sample_ref_halfpel(&bwd, (int)px, (int)py, m->mv_bwd_x, m->mv_bwd_y, &br, &bg, &bb);
-                    r = bidir ? hacc_clamp255(r + ((br * 128u) >> 8)) : br;
-                    g = bidir ? hacc_clamp255(g + ((bg * 128u) >> 8)) : bg;
-                    b = bidir ? hacc_clamp255(b + ((bb * 128u) >> 8)) : bb;
-                }
-                dst[0] = (uint8_t)r;
-                dst[1] = (uint8_t)g;
-                dst[2] = (uint8_t)b;
-            }
-        }
-    }
-}
-
-static void hacc_ref_draw_intra_blks(const sh4der_mpeg2_frame_t *frame, uint8_t *out_rgb) {
-    const uint32_t w = frame->width;
-    const uint32_t h = frame->height;
-    uint32_t i, y, x;
-
-    for (i = 0u; i < frame->intra_blk_count; i++) {
-        const sh4der_mpeg2_res_blk_t *blk = &frame->intra_blks[i];
-        const uint32_t ax = (blk->atlas_idx % SH4DER_MPEG2_INTRA_COLS) * 8u;
-        const uint32_t ay = (blk->atlas_idx / SH4DER_MPEG2_INTRA_COLS) * 8u;
-
-        for (y = 0u; y < 8u && blk->dst_y + y < h; y++) {
-            for (x = 0u; x < 8u && blk->dst_x + x < w; x++) {
-                uint32_t rr, gg, bb;
-                uint8_t *dst = out_rgb + ((blk->dst_y + y) * w + (blk->dst_x + x)) * 3u;
-                ksma_rgb565_unpack(frame->intra_atlas_565[(ay + y) * SH4DER_MPEG2_INTRA_W + (ax + x)],
-                                   &rr, &gg, &bb);
-                dst[0] = (uint8_t)rr;
-                dst[1] = (uint8_t)gg;
-                dst[2] = (uint8_t)bb;
-            }
-        }
-    }
-}
-
-static void hacc_ref_accum_atlas(const sh4der_mpeg2_res_blk_t *blks, uint32_t count,
-                                 const uint16_t *atlas, uint32_t w, uint32_t h,
-                                 uint8_t *out_rgb) {
-    static const uint32_t mod_mul[4] = { 256u, 128u, 64u, 32u };
-    uint32_t i, y, x;
-
-    for (i = 0u; i < count; i++) {
-        const sh4der_mpeg2_res_blk_t *blk = &blks[i];
-        const uint32_t ax = (blk->atlas_idx % SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        const uint32_t ay = (blk->atlas_idx / SH4DER_MPEG2_ATLAS_COLS) * 8u;
-        const uint32_t mul = mod_mul[blk->exp_shift & 3u];
-
-        for (y = 0u; y < 8u && blk->dst_y + y < h; y++) {
-            for (x = 0u; x < 8u && blk->dst_x + x < w; x++) {
-                uint32_t rr, gg, bb;
-                uint8_t *dst = out_rgb + ((blk->dst_y + y) * w + (blk->dst_x + x)) * 3u;
-                ksma_rgb565_unpack(atlas[(ay + y) * SH4DER_MPEG2_ATLAS_W + (ax + x)],
-                                   &rr, &gg, &bb);
-                dst[0] = (uint8_t)hacc_clamp255((uint32_t)dst[0] + ((rr * mul) >> 8));
-                dst[1] = (uint8_t)hacc_clamp255((uint32_t)dst[1] + ((gg * mul) >> 8));
-                dst[2] = (uint8_t)hacc_clamp255((uint32_t)dst[2] + ((bb * mul) >> 8));
-            }
-        }
-    }
-}
-
-void sh4der_mpeg2_hacc_bframe_ref_rgb(const sh4der_mpeg2_dec_t *dec,
-                                      const sh4der_mpeg2_frame_t *frame,
-                                      uint8_t *out_rgb) {
-    hacc_ref_draw_base_mbs(dec, frame, out_rgb);
-    hacc_ref_draw_intra_blks(frame, out_rgb);
-    hacc_ref_accum_atlas(frame->pos_blks, frame->pos_blk_count,
-                         frame->pos_atlas_565, frame->width, frame->height, out_rgb);
-
-    if (frame->neg_blk_count > 0u) {
-        const size_t total = (size_t)frame->width * frame->height * 3u;
-        size_t k;
-        for (k = 0u; k < total; k++) out_rgb[k] = (uint8_t)(255u - out_rgb[k]);
-        hacc_ref_accum_atlas(frame->neg_blks, frame->neg_blk_count,
-                             frame->neg_atlas_565, frame->width, frame->height, out_rgb);
-        for (k = 0u; k < total; k++) out_rgb[k] = (uint8_t)(255u - out_rgb[k]);
-    }
 }
 
 /* ======================================================================== */

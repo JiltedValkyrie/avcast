@@ -32,21 +32,21 @@ void dcv_audio_init(dcv_audio_dsp_t *dsp, uint32_t sample_rate, al_output_mode_t
 
     /* Scale Woodworth ITD delay from 44.1 kHz to the stream's sample rate. */
     scaled_itd = dsp->cue_left.itd_right_smp * (float)dsp->sample_rate
-               * shz_invf_fsrra(AL_BIN_SAMPLE_RATE_HZ);
+               / AL_BIN_SAMPLE_RATE_HZ;
     scaled_itd = shz_clampf(scaled_itd + 0.5f, 1.0f, (float)DCV_AUDIO_RING_MASK);
     dsp->itd_delay_smp = (uint32_t)scaled_itd;
 
     dsp->xfeed_gain = dsp->cue_left.gain_right * DCV_AUDIO_XFEED_SCALE;
-    dsp->norm_gain  = shz_invf_fsrra(1.0f + dsp->xfeed_gain);
+    dsp->norm_gain  = 1.0f / (1.0f + dsp->xfeed_gain);
 
-    wc = SHZ_F_TAU * dsp->cue_left.lpf_hz_right * shz_invf_fsrra((float)dsp->sample_rate);
-    dsp->lpf_alpha = shz_clampf(wc * shz_invf_fsrra(1.0f + wc), 0.05f, 0.95f);
+    wc = SHZ_F_TAU * dsp->cue_left.lpf_hz_right / (float)dsp->sample_rate;
+    dsp->lpf_alpha = shz_clampf(wc / (1.0f + wc), 0.05f, 0.95f);
 }
 
 void dcv_audio_reset(dcv_audio_dsp_t *dsp) {
     al_pl2_hilbert_init(&dsp->pl2);
-    ksma_zero_bytes(dsp->ring_l, sizeof(dsp->ring_l));
-    ksma_zero_bytes(dsp->ring_r, sizeof(dsp->ring_r));
+    shz_memset8(dsp->ring_l, 0u, sizeof(dsp->ring_l));
+    shz_memset8(dsp->ring_r, 0u, sizeof(dsp->ring_r));
     dsp->ring_pos = 0u;
     dsp->lpf_l = 0.0f;
     dsp->lpf_r = 0.0f;
@@ -77,7 +77,7 @@ const char *dcv_audio_mode_name(al_output_mode_t mode) {
     }
 }
 
-static inline int16_t dcv_audio_f32_to_i16_(float x) {
+static inline int16_t dcv_audio_f32_to_i16(float x) {
     const float c = shz_clampf(x, -1.0f, 1.0f);
     return (int16_t)(c * DCV_AUDIO_I16_MAX_F);
 }
@@ -105,8 +105,8 @@ void dcv_audio_process_i16(dcv_audio_dsp_t *dsp, int16_t *interleaved_lr, size_t
             frame.sr = -DCV_AUDIO_PL2_SUR_G * side;
             al_pl2_encode_sample(&dsp->pl2, &frame, &lt, &rt);
 
-            interleaved_lr[i * 2u]      = dcv_audio_f32_to_i16_(lt);
-            interleaved_lr[i * 2u + 1u] = dcv_audio_f32_to_i16_(rt);
+            interleaved_lr[i * 2u]      = dcv_audio_f32_to_i16(lt);
+            interleaved_lr[i * 2u + 1u] = dcv_audio_f32_to_i16(rt);
         }
         return;
     }
@@ -134,8 +134,8 @@ void dcv_audio_process_i16(dcv_audio_dsp_t *dsp, int16_t *interleaved_lr, size_t
             lpf_l += alpha * (del_r - lpf_l);
             lpf_r += alpha * (del_l - lpf_r);
 
-            interleaved_lr[i * 2u]      = dcv_audio_f32_to_i16_((l + xfeed * lpf_l) * norm);
-            interleaved_lr[i * 2u + 1u] = dcv_audio_f32_to_i16_((r + xfeed * lpf_r) * norm);
+            interleaved_lr[i * 2u]      = dcv_audio_f32_to_i16((l + xfeed * lpf_l) * norm);
+            interleaved_lr[i * 2u + 1u] = dcv_audio_f32_to_i16((r + xfeed * lpf_r) * norm);
             pos = (pos + 1u) & DCV_AUDIO_RING_MASK;
         }
         dsp->ring_pos = pos;

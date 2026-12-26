@@ -8,9 +8,8 @@
 */
 
 /** \file    sh4der_mpeg2_ring.c
-    \brief   Single-arena circular allocator with ref-counted I/P snapshots
-             and compacted GPU B-frame payloads for optional look-ahead
-             buffering on Dreamcast and host.
+    \brief   Single-arena circular allocator for optional planar YUV420
+             look-ahead buffering on Dreamcast and host.
 
     Zero forbidden calls: no sq_cpy, memcpy, memmove, memset, pvr_prim, or <math.h>.
 */
@@ -199,17 +198,10 @@ void sh4der_mpeg2_ring_reset(sh4der_mpeg2_ring_t *r) {
     r->q_head = 0u;
     r->q_tail = 0u;
     r->q_count = 0u;
-    r->cached_ref_alloc[0] = -1;
-    r->cached_ref_alloc[1] = -1;
-    r->cached_ref_uid[0] = 0u;
-    r->cached_ref_uid[1] = 0u;
-    r->tail_byte_off = 0u;
     r->eof = 0u;
     for (i = 0u; i < SH4DER_MPEG2_RING_MAX_SLOTS; i++) {
         r->slots[i].in_use = 0u;
         r->slots[i].payload_alloc = -1;
-        r->slots[i].fwd_alloc = -1;
-        r->slots[i].bwd_alloc = -1;
     }
 }
 
@@ -221,8 +213,6 @@ int sh4der_mpeg2_ring_init(sh4der_mpeg2_ring_t *r, const sh4der_mpeg2_ring_cfg_t
         return -1;
     }
     KSMA_ZERO_OBJECT(r);
-    r->cached_ref_alloc[0] = -1;
-    r->cached_ref_alloc[1] = -1;
 
     if (!cfg || cfg->ram_budget_bytes == 0u) {
         return 0; /* Clean opt-out: zero extra RAM. */
@@ -269,8 +259,6 @@ void sh4der_mpeg2_ring_free(sh4der_mpeg2_ring_t *r) {
         r->arena = NULL;
     }
     KSMA_ZERO_OBJECT(r);
-    r->cached_ref_alloc[0] = -1;
-    r->cached_ref_alloc[1] = -1;
 }
 
 /* ======================================================================== */
@@ -290,30 +278,9 @@ static void ring_sync_geom(sh4der_mpeg2_ring_t *r, uint32_t coded_w, uint32_t co
     }
 }
 
-static size_t ring_worst_gpu_bframe_bytes(uint32_t mb_w, uint32_t mb_h) {
-    const uint32_t mb_cnt = mb_w * mb_h;
-    const uint32_t max_luma = (mb_cnt * 4u < SH4DER_MPEG2_ATLAS_MAX_BLKS)
-                                  ? (mb_cnt * 4u)
-                                  : SH4DER_MPEG2_ATLAS_MAX_BLKS;
-    const uint32_t max_intra = (max_luma < SH4DER_MPEG2_INTRA_MAX_BLKS)
-                                   ? max_luma
-                                   : SH4DER_MPEG2_INTRA_MAX_BLKS;
-    const size_t mbs_b = ring_align32((size_t)mb_cnt * sizeof(sh4der_mpeg2_mb_t));
-    const size_t blks_b = ring_align32((size_t)(2u * max_luma + max_intra) *
-                                       sizeof(sh4der_mpeg2_res_blk_t));
-    const size_t pos_rows = ((max_luma + SH4DER_MPEG2_ATLAS_COLS - 1u) /
-                             SH4DER_MPEG2_ATLAS_COLS) * 8u;
-    const size_t pos_b = ring_align32(pos_rows * SH4DER_MPEG2_ATLAS_W * 2u);
-    const size_t intra_rows = ((max_intra + SH4DER_MPEG2_INTRA_COLS - 1u) /
-                               SH4DER_MPEG2_INTRA_COLS) * 8u;
-    const size_t intra_b = ring_align32(intra_rows * SH4DER_MPEG2_INTRA_W * 2u);
-    return mbs_b + blks_b + 2u * pos_b + intra_b + 128u;
-}
-
 bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
-                                  const sh4der_mpeg2_dec_t *dec,
-                                  bool gpu_bframe_mode) {
-    uint32_t cw, ch, mb_w, mb_h;
+                                  const sh4der_mpeg2_dec_t *dec) {
+    uint32_t cw, ch;
     size_t yuv_b, worst_need;
 
     if (!r || !r->enabled || r->eof) {
@@ -329,9 +296,13 @@ bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
         return false;
     }
 
-    if (dec && dec->seq_valid && dec->coded_w > 0u && dec->coded_h > 0u) {
-        cw = dec->coded_w;
-        ch = dec->coded_h;
+    if (dec && dec->seq_valid) {
+        cw = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+        ch = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
+        if (cw == 0u || ch == 0u) {
+            cw = SH4DER_MPEG2_MAX_W;
+            ch = SH4DER_MPEG2_MAX_H;
+        }
     } else if (r->coded_w > 0u && r->coded_h > 0u) {
         cw = r->coded_w;
         ch = r->coded_h;
@@ -340,55 +311,16 @@ bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
         ch = SH4DER_MPEG2_MAX_H;
     }
 
-    mb_w = (cw + 15u) >> 4;
-    mb_h = (ch + 15u) >> 4;
     yuv_b = ring_align32((size_t)cw * ch) +
             2u * ring_align32((size_t)(cw >> 1) * (ch >> 1));
-
-    if (!gpu_bframe_mode) {
-        worst_need = 2u * yuv_b + 64u;
-    } else {
-        worst_need = yuv_b + ring_worst_gpu_bframe_bytes(mb_w, mb_h);
-    }
+    worst_need = yuv_b + 32u;
 
     return ring_free_contiguous(r) >= worst_need;
 }
 
 /* ======================================================================== */
-/* Ref-counted I/P snapshots & frame push/pop/release                       */
+/* Frame push / pop / release                                               */
 /* ======================================================================== */
-
-static int32_t ring_pin_ref(sh4der_mpeg2_ring_t *r,
-                            const sh4der_mpeg2_dec_t *dec,
-                            uint8_t ref_slot,
-                            uint32_t want_uid) {
-    const uint8_t s = ref_slot & 1u;
-    int32_t idx;
-    uint8_t *dst;
-    const size_t y_raw = (size_t)r->coded_w * r->coded_h;
-    const size_t c_raw = (size_t)(r->coded_w >> 1) * (r->coded_h >> 1);
-
-    if (r->cached_ref_alloc[s] >= 0 && r->cached_ref_uid[s] == want_uid) {
-        return r->cached_ref_alloc[s];
-    }
-
-    idx = ring_arena_alloc(r, r->yuv_bytes, want_uid);
-    if (idx < 0) {
-        return -1;
-    }
-
-    dst = r->arena + r->allocs[idx].off;
-    shz_memcpy(dst, dec->ref_y[s], y_raw);
-    shz_memcpy(dst + r->y_bytes, dec->ref_cb[s], c_raw);
-    shz_memcpy(dst + r->y_bytes + r->c_bytes, dec->ref_cr[s], c_raw);
-
-    if (r->cached_ref_alloc[s] >= 0) {
-        ring_arena_release(r, r->cached_ref_alloc[s]);
-    }
-    r->cached_ref_alloc[s] = idx;
-    r->cached_ref_uid[s] = want_uid;
-    return idx;
-}
 
 static int32_t ring_find_free_slot(const sh4der_mpeg2_ring_t *r) {
     uint32_t i;
@@ -401,21 +333,23 @@ static int32_t ring_find_free_slot(const sh4der_mpeg2_ring_t *r) {
 }
 
 int sh4der_mpeg2_ring_decode_one(sh4der_mpeg2_ring_t *r,
-                                 sh4der_mpeg2_dec_t *dec,
-                                 bool gpu_bframe_mode) {
+                                 sh4der_mpeg2_dec_t *dec) {
     sh4der_mpeg2_frame_t raw;
     sh4der_mpeg2_ring_slot_t *slot;
-    int32_t slot_idx;
+    int32_t slot_idx, pa;
+    uint32_t cw, ch;
+    size_t y_raw, c_raw;
+    uint8_t *dst;
     int rc;
 
     if (!r || !r->enabled || !dec) {
         return 0;
     }
-    if (!sh4der_mpeg2_ring_can_accept(r, dec, gpu_bframe_mode)) {
+    if (!sh4der_mpeg2_ring_can_accept(r, dec)) {
         return 0;
     }
 
-    rc = sh4der_mpeg2_decode_next(dec, gpu_bframe_mode, &raw);
+    rc = sh4der_mpeg2_decode_next(dec, &raw);
     if (rc == 0) {
         r->eof = 1u;
         return 0;
@@ -424,160 +358,50 @@ int sh4der_mpeg2_ring_decode_one(sh4der_mpeg2_ring_t *r,
         return rc;
     }
 
-    ring_sync_geom(r, dec->coded_w, dec->coded_h);
+    cw = dec->out_coded_w ? dec->out_coded_w : dec->coded_w;
+    ch = dec->out_coded_h ? dec->out_coded_h : dec->coded_h;
+    ring_sync_geom(r, cw, ch);
     slot_idx = ring_find_free_slot(r);
     if (slot_idx < 0) {
         return 0;
     }
 
+    y_raw = (size_t)r->coded_w * r->coded_h;
+    c_raw = (size_t)(r->coded_w >> 1) * (r->coded_h >> 1);
+    pa = ring_arena_alloc(r, r->yuv_bytes, raw.ref_uid);
+    if (pa < 0) {
+        return 0;
+    }
+
+    dst = r->arena + r->allocs[pa].off;
+    shz_memcpy(dst, raw.y, y_raw);
+    shz_memcpy(dst + r->y_bytes, raw.cb, c_raw);
+    shz_memcpy(dst + r->y_bytes + r->c_bytes, raw.cr, c_raw);
+
     slot = &r->slots[slot_idx];
     KSMA_ZERO_OBJECT(slot);
     slot->frame = raw;
-    slot->payload_alloc = -1;
-    slot->fwd_alloc = -1;
-    slot->bwd_alloc = -1;
-
-    if (raw.is_gpu_bframe) {
-        const size_t mbs_sz = ring_align32((size_t)raw.mb_count * sizeof(sh4der_mpeg2_mb_t));
-        const size_t pos_blk_sz = ring_align32((size_t)raw.pos_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-        const size_t neg_blk_sz = ring_align32((size_t)raw.neg_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-        const size_t intra_blk_sz = ring_align32((size_t)raw.intra_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-        const size_t pos_tex_sz = (raw.pos_blk_count > 0u)
-                                      ? ring_align32(((raw.pos_blk_count + SH4DER_MPEG2_ATLAS_COLS - 1u) /
-                                                      SH4DER_MPEG2_ATLAS_COLS) * 8u * SH4DER_MPEG2_ATLAS_W * 2u)
-                                      : 0u;
-        const size_t neg_tex_sz = (raw.neg_blk_count > 0u)
-                                      ? ring_align32(((raw.neg_blk_count + SH4DER_MPEG2_ATLAS_COLS - 1u) /
-                                                      SH4DER_MPEG2_ATLAS_COLS) * 8u * SH4DER_MPEG2_ATLAS_W * 2u)
-                                      : 0u;
-        const size_t intra_tex_sz = (raw.intra_blk_count > 0u)
-                                        ? ring_align32(((raw.intra_blk_count + SH4DER_MPEG2_INTRA_COLS - 1u) /
-                                                        SH4DER_MPEG2_INTRA_COLS) * 8u * SH4DER_MPEG2_INTRA_W * 2u)
-                                        : 0u;
-        const size_t total_sz = mbs_sz + pos_blk_sz + neg_blk_sz + intra_blk_sz +
-                                pos_tex_sz + neg_tex_sz + intra_tex_sz;
-        int32_t fa, ba, pa;
-        uint8_t *p;
-
-        fa = ring_pin_ref(r, dec, raw.fwd_slot, raw.fwd_ref_uid);
-        if (fa < 0) return 0;
-        r->allocs[fa].refcount++;
-
-        ba = ring_pin_ref(r, dec, raw.bwd_slot, raw.bwd_ref_uid);
-        if (ba < 0) {
-            ring_arena_release(r, fa);
-            return 0;
-        }
-        r->allocs[ba].refcount++;
-
-        pa = (total_sz > 0u) ? ring_arena_alloc(r, total_sz, 0u) : -1;
-        if (total_sz > 0u && pa < 0) {
-            ring_arena_release(r, fa);
-            ring_arena_release(r, ba);
-            return 0;
-        }
-
-        slot->fwd_alloc = fa;
-        slot->bwd_alloc = ba;
-        slot->payload_alloc = pa;
-
-        {
-            const uint8_t *fp = r->arena + r->allocs[fa].off;
-            const uint8_t *bp = r->arena + r->allocs[ba].off;
-            slot->frame.fwd_y  = fp;
-            slot->frame.fwd_cb = fp + r->y_bytes;
-            slot->frame.fwd_cr = fp + r->y_bytes + r->c_bytes;
-            slot->frame.bwd_y  = bp;
-            slot->frame.bwd_cb = bp + r->y_bytes;
-            slot->frame.bwd_cr = bp + r->y_bytes + r->c_bytes;
-        }
-
-        if (pa >= 0) {
-            p = r->arena + r->allocs[pa].off;
-            if (mbs_sz > 0u) {
-                shz_memcpy(p, raw.mbs, (size_t)raw.mb_count * sizeof(sh4der_mpeg2_mb_t));
-                slot->frame.mbs = (const sh4der_mpeg2_mb_t *)(const void *)p;
-                p += mbs_sz;
-            }
-            if (pos_blk_sz > 0u) {
-                shz_memcpy(p, raw.pos_blks, (size_t)raw.pos_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-                slot->frame.pos_blks = (const sh4der_mpeg2_res_blk_t *)(const void *)p;
-                p += pos_blk_sz;
-            }
-            if (neg_blk_sz > 0u) {
-                shz_memcpy(p, raw.neg_blks, (size_t)raw.neg_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-                slot->frame.neg_blks = (const sh4der_mpeg2_res_blk_t *)(const void *)p;
-                p += neg_blk_sz;
-            }
-            if (intra_blk_sz > 0u) {
-                shz_memcpy(p, raw.intra_blks, (size_t)raw.intra_blk_count * sizeof(sh4der_mpeg2_res_blk_t));
-                slot->frame.intra_blks = (const sh4der_mpeg2_res_blk_t *)(const void *)p;
-                p += intra_blk_sz;
-            }
-            if (pos_tex_sz > 0u) {
-                shz_memcpy(p, raw.pos_atlas_565, pos_tex_sz);
-                slot->frame.pos_atlas_565 = (const uint16_t *)(const void *)p;
-                p += pos_tex_sz;
-            }
-            if (neg_tex_sz > 0u) {
-                shz_memcpy(p, raw.neg_atlas_565, neg_tex_sz);
-                slot->frame.neg_atlas_565 = (const uint16_t *)(const void *)p;
-                p += neg_tex_sz;
-            }
-            if (intra_tex_sz > 0u) {
-                shz_memcpy(p, raw.intra_atlas_565, intra_tex_sz);
-                slot->frame.intra_atlas_565 = (const uint16_t *)(const void *)p;
-            }
-        }
-    } else if (raw.pic_type == SH4DER_MPEG2_PIC_B) {
-        const size_t y_raw = (size_t)r->coded_w * r->coded_h;
-        const size_t c_raw = (size_t)(r->coded_w >> 1) * (r->coded_h >> 1);
-        int32_t pa = ring_arena_alloc(r, r->yuv_bytes, 0u);
-        uint8_t *dst;
-        if (pa < 0) {
-            return 0;
-        }
-        dst = r->arena + r->allocs[pa].off;
-        shz_memcpy(dst, raw.y, y_raw);
-        shz_memcpy(dst + r->y_bytes, raw.cb, c_raw);
-        shz_memcpy(dst + r->y_bytes + r->c_bytes, raw.cr, c_raw);
-        slot->payload_alloc = pa;
-        slot->frame.y = dst;
-        slot->frame.cb = dst + r->y_bytes;
-        slot->frame.cr = dst + r->y_bytes + r->c_bytes;
-    } else {
-        /* I or P reference frame: snapshot once into cached_ref_alloc and pin. */
-        int32_t ra = ring_pin_ref(r, dec, raw.ref_slot, raw.ref_uid);
-        uint8_t *rp;
-        if (ra < 0) {
-            return 0;
-        }
-        r->allocs[ra].refcount++;
-        rp = r->arena + r->allocs[ra].off;
-        slot->fwd_alloc = ra;
-        slot->frame.y = rp;
-        slot->frame.cb = rp + r->y_bytes;
-        slot->frame.cr = rp + r->y_bytes + r->c_bytes;
-    }
-
+    slot->payload_alloc = pa;
+    slot->frame.y = dst;
+    slot->frame.cb = dst + r->y_bytes;
+    slot->frame.cr = dst + r->y_bytes + r->c_bytes;
     slot->in_use = 1u;
+
     r->queue[r->q_tail] = (uint16_t)slot_idx;
     r->q_tail = (r->q_tail + 1u) & (SH4DER_MPEG2_RING_MAX_SLOTS - 1u);
     r->q_count++;
-    r->tail_byte_off = raw.stream_byte_off;
     return 1;
 }
 
 uint32_t sh4der_mpeg2_ring_preroll(sh4der_mpeg2_ring_t *r,
                                    sh4der_mpeg2_dec_t *dec,
-                                   bool gpu_bframe_mode,
                                    uint32_t max_us) {
     const uint64_t t0 = ring_now_us();
     if (!r || !r->enabled || !dec) {
         return 0u;
     }
     while (!r->eof && sh4der_mpeg2_ring_fill_pct(r) < r->preroll_pct) {
-        if (sh4der_mpeg2_ring_decode_one(r, dec, gpu_bframe_mode) <= 0) {
+        if (sh4der_mpeg2_ring_decode_one(r, dec) <= 0) {
             break;
         }
         if (max_us > 0u && (ring_now_us() - t0) >= (uint64_t)max_us) {
@@ -617,11 +441,7 @@ void sh4der_mpeg2_ring_release(sh4der_mpeg2_ring_t *r, int32_t slot_handle) {
         return;
     }
     ring_arena_release(r, slot->payload_alloc);
-    ring_arena_release(r, slot->fwd_alloc);
-    ring_arena_release(r, slot->bwd_alloc);
     slot->payload_alloc = -1;
-    slot->fwd_alloc = -1;
-    slot->bwd_alloc = -1;
     slot->in_use = 0u;
 }
 
