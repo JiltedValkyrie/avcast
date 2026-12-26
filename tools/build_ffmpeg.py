@@ -659,15 +659,72 @@ def patch_ffmpeg_dreamcast_local_index(ff_src: Path) -> None:
     print("== Patched libavformat/seek.c for Dreamcast (skip network index buffer scan) ==")
 
 
+def patch_ffmpeg_dreamcast_h264_skip_idct(ff_src: Path) -> None:
+    """Honor avctx->skip_idct in FFmpeg H.264 macroblock reconstruction on __DREAMCAST__.
+
+    Upstream FFmpeg h264_mb_template.c ignores avctx->skip_idct completely, so
+    Baseline H.264 streams (zero B-frames, all P-frames are reference frames)
+    had no dynamic quality lever. On __DREAMCAST__:
+      - skip_idct >= AVDISCARD_NONINTRA (!IS_INTRA): skip luma+chroma residual IDCT
+      - skip_idct >= AVDISCARD_BIDIR    (!IS_INTRA): skip chroma residual IDCT
+      - skip_idct >= AVDISCARD_ALL      (IS_INTRA):  skip chroma residual IDCT
+    Always clears skipped sl->mb entries so CAVLC/CABAC next-MB assumptions hold.
+    """
+    sentinel = "/* AVCAST_DC_H264_SKIP_IDCT */"
+    mb_tpl = ff_src / "libavcodec" / "h264_mb_template.c"
+    if not mb_tpl.is_file():
+        return
+    raw = mb_tpl.read_text(encoding="utf-8")
+    if sentinel in raw:
+        return
+
+    text = raw.replace("\r\n", "\n")
+    target = (
+        "        hl_decode_mb_idct_luma(h, sl, mb_type, SIMPLE, transform_bypass,\n"
+        "                               PIXEL_SHIFT, block_offset, linesize, dest_y, 0);\n"
+        "\n"
+        "        if ((SIMPLE || !CONFIG_GRAY || !(h->flags & AV_CODEC_FLAG_GRAY)) &&\n"
+        "            (sl->cbp & 0x30)) {"
+    )
+    if target not in text:
+        raise SystemExit("patch_ffmpeg_dreamcast_h264_skip_idct: unexpected h264_mb_template.c layout")
+
+    replacement = (
+        f"        {sentinel}\n"
+        "#ifdef __DREAMCAST__\n"
+        "        if (!IS_INTRA(mb_type) && h->avctx->skip_idct >= AVDISCARD_NONINTRA) {\n"
+        "            memset(sl->mb, 0, sizeof(sl->mb));\n"
+        "            return;\n"
+        "        }\n"
+        "#endif\n"
+        "        hl_decode_mb_idct_luma(h, sl, mb_type, SIMPLE, transform_bypass,\n"
+        "                               PIXEL_SHIFT, block_offset, linesize, dest_y, 0);\n"
+        "\n"
+        "#ifdef __DREAMCAST__\n"
+        "        if (((!IS_INTRA(mb_type) && h->avctx->skip_idct >= AVDISCARD_BIDIR) ||\n"
+        "             h->avctx->skip_idct >= AVDISCARD_ALL) && (sl->cbp & 0x30)) {\n"
+        "            memset(sl->mb + (16 * 16 << PIXEL_SHIFT), 0,\n"
+        "                   (size_t)(16 * 16 * 2) << (PIXEL_SHIFT + 1));\n"
+        "        } else\n"
+        "#endif\n"
+        "        if ((SIMPLE || !CONFIG_GRAY || !(h->flags & AV_CODEC_FLAG_GRAY)) &&\n"
+        "            (sl->cbp & 0x30)) {"
+    )
+    mb_tpl.write_text(text.replace(target, replacement, 1), encoding="utf-8", newline="\n")
+    print("== Patched libavcodec/h264_mb_template.c for Dreamcast (skip_idct Q1..Q3) ==")
+
+
 def build_dc(bash_exe: Path, kos_base: Path, ff_src: Path, prefix: Path,
              force: bool, rebuild_tx: bool = False, rebuild_qpel: bool = False,
-             rebuild_seek: bool = False) -> None:
+             rebuild_seek: bool = False, rebuild_mb: bool = False) -> None:
     bdir = BUILD_TMP / "dc"
     refuse_c(prefix)
-    if (rebuild_tx or rebuild_qpel or rebuild_seek) and not force:
+    if (rebuild_tx or rebuild_qpel or rebuild_seek or rebuild_mb) and not force:
         rm_targets = []
         if rebuild_qpel and (bdir / "libavcodec" / "h264qpel.o").is_file():
             rm_targets.extend(["libavcodec/h264qpel.o", "libavcodec/libavcodec.a"])
+        if rebuild_mb and (bdir / "libavcodec" / "h264_mb.o").is_file():
+            rm_targets.extend(["libavcodec/h264_mb.o", "libavcodec/libavcodec.a"])
         if rebuild_seek and (bdir / "libavformat" / "seek.o").is_file():
             rm_targets.extend(["libavformat/seek.o", "libavformat/libavformat.a"])
         if rebuild_tx and (bdir / "libavutil" / "tx.o").is_file():
@@ -727,6 +784,7 @@ def main() -> None:
     ap.add_argument("--rebuild-tx", action="store_true", help="Incrementally rebuild trimmed Dreamcast libavutil/tx*")
     ap.add_argument("--rebuild-qpel", action="store_true", help="Incrementally rebuild Dreamcast libavcodec/h264qpel.o")
     ap.add_argument("--rebuild-seek", action="store_true", help="Incrementally rebuild Dreamcast libavformat/seek.o")
+    ap.add_argument("--rebuild-mb", action="store_true", help="Incrementally rebuild Dreamcast libavcodec/h264_mb.o")
     ap.add_argument("--host-only", action="store_true", help="Build only host FFmpeg")
     ap.add_argument("--dc-only", action="store_true", help="Build only Dreamcast FFmpeg")
     args = ap.parse_args()
@@ -746,11 +804,12 @@ def main() -> None:
     patch_ffmpeg_dreamcast_tx(ff_src)
     patch_ffmpeg_dreamcast_h264_qpel(ff_src)
     patch_ffmpeg_dreamcast_local_index(ff_src)
+    patch_ffmpeg_dreamcast_h264_skip_idct(ff_src)
     if not args.dc_only:
         build_host(bash_exe, ff_src, ff_host, args.force)
     if not args.host_only:
         build_dc(bash_exe, kos_base, ff_src, ff_dc, args.force,
-                 args.rebuild_tx, args.rebuild_qpel, args.rebuild_seek)
+                 args.rebuild_tx, args.rebuild_qpel, args.rebuild_seek, args.rebuild_mb)
     print("DONE: minimal FFmpeg built.")
 
 

@@ -109,6 +109,9 @@ static uint64_t         g_vid_time_base_us;
 static uint64_t         g_vid_pts_base_us;
 static uint64_t         g_vid_pts_cur_us;
 static uint8_t          g_vid_has_pts;
+static float            g_avg_work_ms;
+static uint8_t          g_cur_q = SH4DER_MPEG2_Q_HIGH;
+static int              g_good_frames;
 static uint64_t         g_wav_played_base;
 static uint64_t         g_audio_clock_max_us;
 static uint64_t         g_audio_last_adv_us;
@@ -604,6 +607,9 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
     g_vid_time_base_us = timer_us_gettime64();
     g_last_tick_us = g_vid_time_base_us;
     g_pause_start_us = g_vid_time_base_us;
+    g_avg_work_ms = 0.0f;
+    g_cur_q = SH4DER_MPEG2_Q_HIGH;
+    g_good_frames = 0;
     *has_frame = 1;
     g_force_render = 2;
     printf("dcv: open_entry ok idx=%lu %s %lux%lu fps=%lu\n",
@@ -884,8 +890,6 @@ int main(void) {
     float disp_fps = 25.0f;
     float avg_dec_ms = 0.0f;
     float mode_fps[SH4DER_MPEG2_MODE_COUNT] = { 0.0f, 0.0f };
-    uint8_t cur_q = SH4DER_MPEG2_Q_HIGH;
-    int good_frames = 0;
 
 
     /* KOS already selected the cable and initialised the RGB565 display. */
@@ -1152,27 +1156,30 @@ int main(void) {
 
             {
                 const float period_ms = (float)period * 0.001f;
-                if ((lag_ms > 160 && total_q < 4u) || avg_dec_ms > period_ms * 1.6f) {
-                    cur_q = SH4DER_MPEG2_Q_SKIP_B;
-                    good_frames = 0;
-                } else if ((lag_ms > 90 && total_q < 8u) || avg_dec_ms > period_ms * 1.25f) {
-                    cur_q = SH4DER_MPEG2_Q_FAST;
-                    good_frames = 0;
-                } else if ((lag_ms > 40 && total_q < 12u) || avg_dec_ms > period_ms * 1.05f) {
-                    cur_q = SH4DER_MPEG2_Q_MED;
-                    good_frames = 0;
-                } else if (lag_ms < 25 && avg_dec_ms < period_ms * 0.85f) {
-                    good_frames++;
-                    if (good_frames >= 10 && cur_q > SH4DER_MPEG2_Q_HIGH) {
-                        cur_q--;
-                        good_frames = 0;
+                const float eff_ms = (g_avg_work_ms > avg_dec_ms) ? g_avg_work_ms : avg_dec_ms;
+                if ((lag_ms > 160 && total_q < 4u) || eff_ms > period_ms * 1.45f) {
+                    g_cur_q = SH4DER_MPEG2_Q_SKIP_B;
+                    g_good_frames = 0;
+                } else if ((lag_ms > 90 && total_q < 8u) || eff_ms > period_ms * 1.18f) {
+                    g_cur_q = SH4DER_MPEG2_Q_FAST;
+                    g_good_frames = 0;
+                } else if ((lag_ms > 40 && total_q < 12u) || eff_ms > period_ms * 0.98f) {
+                    g_cur_q = SH4DER_MPEG2_Q_MED;
+                    g_good_frames = 0;
+                } else if (lag_ms < 25 && eff_ms < period_ms * 0.78f) {
+                    g_good_frames++;
+                    if (g_good_frames >= 15 && g_cur_q > SH4DER_MPEG2_Q_HIGH) {
+                        g_cur_q--;
+                        g_good_frames = 0;
                     }
                 }
             }
-            dcv_vcodec_set_quality(&g_vcodec, cur_q);
+            dcv_vcodec_set_quality(&g_vcodec, g_cur_q);
 
             if (clock_us + 8000ull >= video_us) {
                 sh4der_mpeg2_dec_t *m2 = dcv_vcodec_get_m2_dec(&g_vcodec);
+                const uint64_t work_t0 = timer_us_gettime64();
+                const uint32_t prev_fidx = g_frame.frame_index;
                 int got = 0;
 
                 /* 1. Zero-copy pop straight from VRAM streaming ring. */
@@ -1220,6 +1227,13 @@ int main(void) {
                 }
 
                 if (got) {
+                    const uint64_t work_us = timer_us_gettime64() - work_t0;
+                    const uint32_t df = (g_frame.frame_index > prev_fidx)
+                                            ? (g_frame.frame_index - prev_fidx) : 1u;
+                    const float wms = ((float)work_us * 0.001f) * shz_invf_fsrra((float)df);
+                    g_avg_work_ms = (g_avg_work_ms > 0.1f)
+                                        ? (g_avg_work_ms * 0.80f + wms * 0.20f)
+                                        : wms;
                     if (g_force_render < 1) g_force_render = 1;
                     avg_dec_ms = avg_dec_ms * 0.85f + ((float)g_frame.decode_us * 0.001f) * 0.15f;
                     next_frame_us += period;
@@ -1324,7 +1338,7 @@ int main(void) {
             hud_st.buf_ratio    = buf_r;
             hud_st.disp_fps_i   = (int)(disp_fps + 0.5f);
             hud_st.avg_dec_ms_i = (int)(avg_dec_ms + 0.5f);
-            hud_st.cur_q        = cur_q;
+            hud_st.cur_q        = g_cur_q;
             hud_st.mode_fps_i[0] = (int)(mode_fps[0] + 0.5f);
             hud_st.mode_fps_i[1] = (int)(mode_fps[1] + 0.5f);
             hud_st.perf_line    = g_perf_line;
@@ -1332,8 +1346,11 @@ int main(void) {
             hud_st.toast_active = (uint8_t)((g_toast[0] != '\0' && now < g_toast_until_us) ? 1u : 0u);
 
             hud_dirty = dcv_hud_update(&g_hud, &hud_st, &g_pl);
-            if (hud_dirty != DCV_HUD_DIRTY_NONE && g_force_render < 2) {
-                g_force_render = 2;
+            if (hud_dirty != DCV_HUD_DIRTY_NONE) {
+                const int need = (paused || !has_frame) ? 2 : 1;
+                if (g_force_render < need) {
+                    g_force_render = need;
+                }
             }
             if (g_force_render > 0) {
                 render_scene(&g_hud, mode, fullscreen, has_frame);
@@ -1359,7 +1376,6 @@ int main(void) {
                 const uint64_t ahead_us = g_ring.decode_budget_us
                                               ? (uint64_t)g_ring.decode_budget_us
                                               : (uint64_t)DCV_RING_AHEAD_US;
-                const uint32_t total_q = sh4der_mpeg2_pvr_ring_queued(&g_pvr) + sh4der_mpeg2_ring_queued(&g_ring);
 
                 /* 1. Promote oldest RAM-ring frame into free VRAM slot so VRAM ring never starves. */
                 if (sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
@@ -1373,9 +1389,9 @@ int main(void) {
                     }
                 }
 
-                /* 2. Decode one frame ahead into VRAM (if RAM ring empty) or RAM overflow ring. */
+                /* 2. Decode one frame ahead only when paused or spare time remains (never stall). */
                 if (!m2->eof && !g_ring.eof &&
-                    (paused || spare_us >= ahead_us || total_q < 4u)) {
+                    (paused || spare_us >= ahead_us)) {
                     sh4der_fault_stage(&g_fault_crumbs, "lookahead");
                     if (sh4der_mpeg2_ring_queued(&g_ring) == 0u &&
                         sh4der_mpeg2_pvr_ring_has_space(&g_pvr)) {

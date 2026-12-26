@@ -232,14 +232,14 @@ static void mp4_set_quality(dcv_vcodec_t *v, uint8_t q_level) {
         p->vctx->skip_idct = AVDISCARD_DEFAULT;
         p->vctx->skip_frame = AVDISCARD_DEFAULT;
     } else if (q_level == SH4DER_MPEG2_Q_MED) {
-        p->vctx->skip_idct = AVDISCARD_NONREF;
+        p->vctx->skip_idct = AVDISCARD_BIDIR;
         p->vctx->skip_frame = AVDISCARD_DEFAULT;
     } else if (q_level == SH4DER_MPEG2_Q_FAST) {
-        p->vctx->skip_idct = AVDISCARD_BIDIR;
-        p->vctx->skip_frame = AVDISCARD_BIDIR;
-    } else {
-        p->vctx->skip_idct = AVDISCARD_NONREF;
+        p->vctx->skip_idct = AVDISCARD_NONINTRA;
         p->vctx->skip_frame = AVDISCARD_NONREF;
+    } else {
+        p->vctx->skip_idct = AVDISCARD_ALL;
+        p->vctx->skip_frame = AVDISCARD_BIDIR;
     }
 }
 

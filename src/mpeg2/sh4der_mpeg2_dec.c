@@ -586,7 +586,14 @@ static int decode_block_ex(sh4der_mpeg2_dec_t *dec, int comp, int is_intra,
             idx = 1;
         }
         if (skip_mode == 2) {
-            bs_skip_ac_coeffs(dec);
+            if (!is_intra) {
+                int run = 0, level = 0;
+                if (decode_dct_rl(dec, true, &run, &level)) {
+                    bs_skip_ac_coeffs(dec);
+                }
+            } else {
+                bs_skip_ac_coeffs(dec);
+            }
             return 0;
         }
         if (skip_mode == 1) {
@@ -1100,6 +1107,8 @@ static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
                 } else if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B && !is_intra) {
                     if (b >= 4 && dec->b_quality >= SH4DER_MPEG2_Q_MED) skip_mode = 2;
                     else if (dec->b_quality >= SH4DER_MPEG2_Q_FAST) skip_mode = 1;
+                } else if (dec->cur_pic_type == SH4DER_MPEG2_PIC_P && !is_intra) {
+                    if (b >= 4 && dec->b_quality >= SH4DER_MPEG2_Q_FAST) skip_mode = 2;
                 }
                 decode_block_ex(dec, b, is_intra ? 1 : 0, skip_mode, blocks[b]);
                 if (skip_mode == 2) {

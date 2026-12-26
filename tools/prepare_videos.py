@@ -69,8 +69,8 @@ CODEC_BUDGETS = {
         "max_v_kbps": 400,
         "maxrate_kbps": 520,
         "bufsize_kbps": 800,
-        "a_kbps": 96,
-        "a_hz": 44100,
+        "a_kbps": 64,
+        "a_hz": 22050,
     },
 }
 
