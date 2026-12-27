@@ -44,6 +44,9 @@
 #define DCV_ENABLE_VCODEC_MP4 0
 #endif
 #endif
+#ifndef DCV_ENABLE_VCODEC_VQ
+#define DCV_ENABLE_VCODEC_VQ 1
+#endif
 
 #ifndef DCV_ENABLE_ACODEC_WAV
 #define DCV_ENABLE_ACODEC_WAV 1
@@ -129,7 +132,8 @@ typedef enum dcv_vcodec_id {
     DCV_VCODEC_NONE  = 0,
     DCV_VCODEC_MPEG2 = 1,
     DCV_VCODEC_MPEG1 = 2,
-    DCV_VCODEC_MP4   = 3
+    DCV_VCODEC_MP4   = 3,
+    DCV_VCODEC_VQ    = 4
 } dcv_vcodec_id_t;
 
 typedef struct dcv_codec_frame {
@@ -140,6 +144,11 @@ typedef struct dcv_codec_frame {
     const uint8_t *y;
     const uint8_t *cb;
     const uint8_t *cr;
+    const uint8_t *vq_data;
+    uint32_t       vq_bytes;
+    uint16_t       vq_tex_dim;
+    uint8_t        is_vq;
+    uint8_t        pad_vq;
     float          pts_sec;
     uint64_t       pts_us;
     uint8_t        has_pts;

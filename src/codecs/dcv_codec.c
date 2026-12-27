@@ -35,6 +35,9 @@ static const dcv_vcodec_ops_t *const g_vcodecs[] = {
 #if DCV_ENABLE_VCODEC_MP4
     &dcv_vcodec_mp4_ops,
 #endif
+#if DCV_ENABLE_VCODEC_VQ
+    &dcv_vcodec_vq_ops,
+#endif
     NULL
 };
 

@@ -521,21 +521,30 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
         }
 
         if (g_pvr.initialized &&
-            (g_pvr.video_w != mf.width || g_pvr.video_h != mf.height)) {
+            (g_pvr.video_w != mf.width || g_pvr.video_h != mf.height ||
+             g_pvr.is_vq != mf.is_vq || (mf.is_vq && g_pvr.tex_w != mf.vq_tex_dim))) {
             pvr_sync_if_busy();
             sh4der_mpeg2_pvr_free(&g_pvr);
         }
-        if (!g_pvr.initialized &&
-            sh4der_mpeg2_pvr_init(&g_pvr, mf.width, mf.height) != 0) {
-            printf("dcv: open_entry pvr_init failed %lux%lu\n",
-                   (unsigned long)mf.width, (unsigned long)mf.height);
-            fflush(stdout);
-            dcv_vcodec_close(&g_vcodec);
-            *has_frame = 0;
-            return -1;
+        if (!g_pvr.initialized) {
+            int prc = mf.is_vq
+                ? sh4der_mpeg2_pvr_init_vq(&g_pvr, mf.width, mf.height, mf.vq_tex_dim)
+                : sh4der_mpeg2_pvr_init(&g_pvr, mf.width, mf.height);
+            if (prc != 0) {
+                printf("dcv: open_entry pvr_init failed %lux%lu\n",
+                       (unsigned long)mf.width, (unsigned long)mf.height);
+                fflush(stdout);
+                dcv_vcodec_close(&g_vcodec);
+                *has_frame = 0;
+                return -1;
+            }
         }
 
-        if (mf.is_native_m2 && m2) {
+        if (mf.is_vq) {
+            sh4der_mpeg2_pvr_upload_vq(&g_pvr, mf.vq_data, mf.vq_bytes,
+                                       mf.frame_index, mf.decode_us,
+                                       mf.stream_byte_off, &g_frame);
+        } else if (mf.is_native_m2 && m2) {
             g_frame = mf.native_frame;
             sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_frame);
         } else {
@@ -583,6 +592,20 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
                 }
             }
             sh4der_fault_beat(&g_fault_crumbs);
+            g_vid_has_pts = 0u;
+        } else if (g_vcodec.id == DCV_VCODEC_VQ) {
+            /* Pre-roll native PowerVR2 VQ VRAM streaming ring. */
+            const uint64_t pt0 = timer_us_gettime64();
+            sh4der_fault_beat(&g_fault_crumbs);
+            while (!g_vcodec.eof && sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                   (timer_us_gettime64() - pt0) < 350000ull) {
+                dcv_codec_frame_t nf;
+                if (dcv_vcodec_decode_video(&g_vcodec, &nf) <= 0) break;
+                sh4der_mpeg2_pvr_ring_push_vq(&g_pvr, nf.vq_data, nf.vq_bytes,
+                                              nf.frame_index, nf.decode_us,
+                                              nf.stream_byte_off);
+                sh4der_fault_beat(&g_fault_crumbs);
+            }
             g_vid_has_pts = 0u;
         } else {
             /* Pre-roll VRAM YUV422 ring + 8 MB Main-RAM overflow ring for H.264 (.MP4). */
@@ -668,6 +691,7 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
     new_ratio = shz_clampf(cur_ratio + delta_ratio, 0.0f, 0.99f);
     g_play_sec = new_ratio * dur_s;
 
+    audio_pause();
     sh4der_mpeg2_ring_reset(&g_ring);
     if (g_pvr.initialized) {
         sh4der_mpeg2_pvr_ring_reset(&g_pvr);
@@ -686,7 +710,11 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
     g_pause_start_us = g_vid_time_base_us;
 
     if (dcv_vcodec_decode_video(&g_vcodec, &mf) > 0) {
-        if (mf.is_native_m2 && m2) {
+        if (mf.is_vq) {
+            sh4der_mpeg2_pvr_upload_vq(&g_pvr, mf.vq_data, mf.vq_bytes,
+                                       mf.frame_index, mf.decode_us,
+                                       mf.stream_byte_off, &g_frame);
+        } else if (mf.is_native_m2 && m2) {
             g_frame = mf.native_frame;
             sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_frame);
         } else {
@@ -704,6 +732,13 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
     }
     if (paused) {
         audio_pause();
+    } else if (g_audio_active && g_snd_hnd != SND_STREAM_INVALID) {
+        snd_stream_volume(g_snd_hnd, g_volume);
+        snd_stream_start(g_snd_hnd, (int)g_wav_rate, (g_wav_ch == 2u) ? 1 : 0);
+        g_wav_played_base = g_wav_played_bytes;
+        g_audio_clock_max_us = 0ull;
+        g_audio_got_any = 0;
+        g_audio_paused = 0;
     }
 }
 
@@ -1278,7 +1313,11 @@ int main(void) {
                     }
                     if (rc > 0) {
                         sh4der_fault_stage(&g_fault_crumbs, "upload");
-                        if (mf.is_native_m2 && m2) {
+                        if (mf.is_vq) {
+                            sh4der_mpeg2_pvr_upload_vq(&g_pvr, mf.vq_data, mf.vq_bytes,
+                                                       mf.frame_index, mf.decode_us,
+                                                       mf.stream_byte_off, &g_frame);
+                        } else if (mf.is_native_m2 && m2) {
                             g_frame = mf.native_frame;
                             sh4der_mpeg2_pvr_upload_frame(&g_pvr, &g_frame);
                         } else {
@@ -1493,6 +1532,18 @@ int main(void) {
                             const int rc = sh4der_mpeg2_ring_decode_one(&g_ring, m2);
                             const uint32_t dec_us = (rc > 0) ? (uint32_t)(timer_us_gettime64() - dt0) : 0u;
                             account_m2_prof(m2, io0, dec_us);
+                        }
+                        if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
+                    }
+                } else if (g_vcodec.id == DCV_VCODEC_VQ) {
+                    if (!g_vcodec.eof && sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                        (paused || spare_us >= ahead_us)) {
+                        dcv_codec_frame_t nf;
+                        sh4der_fault_stage(&g_fault_crumbs, "lookahead");
+                        if (dcv_vcodec_decode_video(&g_vcodec, &nf) > 0) {
+                            sh4der_mpeg2_pvr_ring_push_vq(&g_pvr, nf.vq_data, nf.vq_bytes,
+                                                          nf.frame_index, nf.decode_us,
+                                                          nf.stream_byte_off);
                         }
                         if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
                     }

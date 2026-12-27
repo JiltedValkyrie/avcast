@@ -258,6 +258,84 @@ int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t vide
     return 0;
 }
 
+int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h,
+                             uint32_t tex_dim) {
+    const int fmt_vq = PVR_TXRFMT_RGB565 | PVR_TXRFMT_VQ_ENABLE | PVR_TXRFMT_TWIDDLED;
+    size_t vq_bytes, avail;
+    uint32_t want, k;
+
+    if (!p || video_w == 0u || video_h == 0u ||
+        (tex_dim != 256u && tex_dim != 512u && tex_dim != 1024u)) {
+        return -1;
+    }
+
+    pvr_wait_ready();
+    pvr_wait_render_done();
+
+    if (!g_rd_hooked) {
+        g_scene_submitted_seq = 0u;
+        g_scene_done_seq = 0u;
+        g_rd_prev_hdl = asic_evt_set_handler(ASIC_EVT_PVR_RENDERDONE_TSP, pvr_render_done_isr, NULL);
+        sh4der_pvrx_scene_watch(NULL, pvr_on_scene_finish);
+        g_rd_hooked = 1;
+    }
+
+    KSMA_ZERO_OBJECT(p);
+    p->is_vq = 1u;
+    p->video_w = video_w;
+    p->video_h = video_h;
+    p->mb_w = (video_w + 15u) >> 4;
+    p->mb_h = (video_h + 15u) >> 4;
+    p->tex_w = tex_dim;
+    p->tex_h = tex_dim;
+    p->inv_tex_w = 1.0f / (float)tex_dim;
+    p->inv_tex_h = 1.0f / (float)tex_dim;
+
+    vq_bytes = 2048u + (size_t)(tex_dim >> 1) * (size_t)(tex_dim >> 1);
+    p->vq_bytes = vq_bytes;
+
+    avail = pvr_mem_available();
+    want = (avail > 524288u) ? (uint32_t)((avail - 524288u) / vq_bytes) : 3u;
+    if (want < 3u) want = 3u;
+    if (want > SH4DER_MPEG2_PVR_MAX_SLOTS) want = SH4DER_MPEG2_PVR_MAX_SLOTS;
+
+    for (k = 0u; k < want; k++) {
+        p->vram_tex[k] = pvr_mem_malloc(vq_bytes);
+        if (!p->vram_tex[k]) {
+            break;
+        }
+        compile_yuv_op_hdr(&p->hdr_vram_op[k], fmt_vq,
+                           (int)tex_dim, (int)tex_dim, p->vram_tex[k]);
+        p->vram_cap++;
+    }
+    if (p->vram_cap < 3u) {
+        sh4der_mpeg2_pvr_free(p);
+        return -1;
+    }
+
+    hacc_alu_init(&p->alu);
+    {
+        pvr_poly_cxt_t cxt;
+        pvr_poly_cxt_col(&cxt, PVR_LIST_TR_POLY);
+        cxt.gen.culling = PVR_CULLING_NONE;
+        cxt.depth.comparison = PVR_DEPTHCMP_ALWAYS;
+        cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
+        cxt.blend.src = PVR_BLEND_DESTCOLOR;
+        cxt.blend.dst = PVR_BLEND_ONE;
+        cxt.blend.src_enable = false;
+        cxt.blend.dst_enable = false;
+        pvr_poly_compile(&p->hdr_post_acc2_load, &cxt);
+    }
+
+    p->initialized = 1;
+    printf("dcv: pvr VQ vram ring %lu slots (%lu KB, tex=%lux%lu)\n",
+           (unsigned long)p->vram_cap,
+           (unsigned long)((p->vram_cap * vq_bytes) / 1024u),
+           (unsigned long)tex_dim, (unsigned long)tex_dim);
+    fflush(stdout);
+    return 0;
+}
+
 void sh4der_mpeg2_pvr_free(sh4der_mpeg2_pvr_t *p) {
     uint32_t k;
     if (!p) {
@@ -486,6 +564,63 @@ int sh4der_mpeg2_pvr_ring_push_yuv_strided(sh4der_mpeg2_pvr_t *p,
     s = pvr_pick_free_slot(p);
     upload_yuv420_slot(p, s, y_p, y_stride, cb_p, cr_p, c_stride,
                        p->mb_w, p->mb_h, true);
+    pvr_vq_enqueue(p, s, SH4DER_MPEG2_PIC_I, 0u,
+                   frame_index, decode_us, 0u, stream_byte_off);
+    return 1;
+}
+
+static void upload_vq_slot(sh4der_mpeg2_pvr_t *p, uint8_t slot,
+                           const uint8_t *vq_data, size_t vq_bytes) {
+    const uint64_t t0 = timer_us_gettime64();
+    const size_t n = (vq_bytes <= p->vq_bytes) ? vq_bytes : p->vq_bytes;
+    void *dst = (void *)(((uintptr_t)p->vram_tex[slot] & 0x00ffffffu) | 0xa4000000u);
+    sq_lock(dst);
+    shz_sq_memcpy32(dst, vq_data, n & ~(size_t)31u);
+    void *sq_dst = sq_lock(dst);
+    shz_sq_memcpy32(sq_dst, vq_data, n & ~(size_t)31u);
+    sq_unlock();
+    p->prof_sq_us += (timer_us_gettime64() - t0);
+    p->prof_yuv_uploads++;
+}
+
+int sh4der_mpeg2_pvr_upload_vq(sh4der_mpeg2_pvr_t *p,
+                               const uint8_t *vq_data, size_t vq_bytes,
+                               uint32_t frame_index, uint32_t decode_us,
+                               uint64_t stream_byte_off,
+                               sh4der_mpeg2_frame_t *out_frame) {
+    uint8_t s;
+    if (!p || !p->initialized || !p->is_vq || !vq_data || vq_bytes == 0u || p->vram_cap == 0u) {
+        return 0;
+    }
+    s = pvr_pick_free_slot(p);
+    upload_vq_slot(p, s, vq_data, vq_bytes);
+    p->slot_queued[s] = 0u;
+    p->prev_disp_vram_slot = p->disp_vram_slot;
+    p->disp_vram_slot = s;
+    if (out_frame) {
+        KSMA_ZERO_OBJECT(out_frame);
+        out_frame->width = p->video_w;
+        out_frame->height = p->video_h;
+        out_frame->mb_w = p->mb_w;
+        out_frame->mb_h = p->mb_h;
+        out_frame->pic_type = SH4DER_MPEG2_PIC_I;
+        out_frame->frame_index = frame_index;
+        out_frame->decode_us = decode_us;
+        out_frame->stream_byte_off = stream_byte_off;
+    }
+    return 1;
+}
+
+int sh4der_mpeg2_pvr_ring_push_vq(sh4der_mpeg2_pvr_t *p,
+                                  const uint8_t *vq_data, size_t vq_bytes,
+                                  uint32_t frame_index, uint32_t decode_us,
+                                  uint64_t stream_byte_off) {
+    uint8_t s;
+    if (!p || !p->is_vq || !vq_data || vq_bytes == 0u || !sh4der_mpeg2_pvr_ring_has_space(p)) {
+        return 0;
+    }
+    s = pvr_pick_free_slot(p);
+    upload_vq_slot(p, s, vq_data, vq_bytes);
     pvr_vq_enqueue(p, s, SH4DER_MPEG2_PIC_I, 0u,
                    frame_index, decode_us, 0u, stream_byte_off);
     return 1;

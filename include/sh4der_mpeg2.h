@@ -474,7 +474,9 @@ typedef struct sh4der_mpeg2_pvr {
     uint32_t       mb_w;
     uint32_t       mb_h;
     uint8_t        use_stride;
-    uint8_t        pad_stride[3];
+    uint8_t        is_vq;
+    uint8_t        pad_stride[2];
+    size_t         vq_bytes;
 
     /* Multi-slot VRAM YUV422 streaming pool (auto-sized from pvr_mem_available()). */
     pvr_ptr_t      vram_tex[SH4DER_MPEG2_PVR_MAX_SLOTS];
@@ -534,6 +536,23 @@ void sh4der_mpeg2_pvr_prof_take(sh4der_mpeg2_pvr_t *p, sh4der_mpeg2_pvr_prof_t *
 
 /** \brief Allocate VRAM YUV422 streaming ring, staging row, and PVR2 headers. */
 int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h);
+
+/** \brief Allocate VRAM native PowerVR2 VQ streaming ring (RGB565 | VQ | TWIDDLED). */
+int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h,
+                             uint32_t tex_dim);
+
+/** \brief Stream one native PowerVR2 VQ frame into a free VRAM slot and queue it. */
+int sh4der_mpeg2_pvr_ring_push_vq(sh4der_mpeg2_pvr_t *p,
+                                  const uint8_t *vq_data, size_t vq_bytes,
+                                  uint32_t frame_index, uint32_t decode_us,
+                                  uint64_t stream_byte_off);
+
+/** \brief Direct single-frame native PowerVR2 VQ upload via Store Queues. */
+int sh4der_mpeg2_pvr_upload_vq(sh4der_mpeg2_pvr_t *p,
+                               const uint8_t *vq_data, size_t vq_bytes,
+                               uint32_t frame_index, uint32_t decode_us,
+                               uint64_t stream_byte_off,
+                               sh4der_mpeg2_frame_t *out_frame);
 
 /** \brief Free all VRAM and RAM resources owned by the PVR backend. */
 void sh4der_mpeg2_pvr_free(sh4der_mpeg2_pvr_t *p);

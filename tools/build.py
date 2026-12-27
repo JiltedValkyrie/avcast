@@ -15,7 +15,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-ALL_VCODECS = ("mpeg2", "mpeg1", "mp4")
+ALL_VCODECS = ("mpeg2", "mpeg1", "mp4", "vq")
 ALL_ACODECS = ("wav", "mp2", "aac")
 
 
@@ -40,6 +40,7 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
         f"-DDCV_ENABLE_VCODEC_MPEG2={1 if 'mpeg2' in vcodecs else 0}",
         f"-DDCV_ENABLE_VCODEC_MPEG1={1 if 'mpeg1' in vcodecs else 0}",
         f"-DDCV_ENABLE_VCODEC_MP4={1 if en_mp4 else 0}",
+        f"-DDCV_ENABLE_VCODEC_VQ={1 if 'vq' in vcodecs else 0}",
         f"-DDCV_ENABLE_ACODEC_WAV={1 if 'wav' in acodecs else 0}",
         f"-DDCV_ENABLE_ACODEC_MP2={1 if en_mp2 else 0}",
         f"-DDCV_ENABLE_ACODEC_AAC={1 if en_aac else 0}",
@@ -60,6 +61,8 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
             "src/codecs/video/dcv_vcodec_mp4.c",
         ])
         dc_asm_srcs.append("src/h264/sh4_h264_asm.S")
+    if "vq" in vcodecs:
+        srcs.append("src/codecs/video/dcv_vcodec_vq.c")
     if "wav" in acodecs:
         srcs.append("src/codecs/audio/dcv_acodec_wav.c")
     if en_mp2:

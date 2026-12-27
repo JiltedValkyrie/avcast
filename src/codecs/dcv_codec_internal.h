@@ -56,6 +56,9 @@ extern const dcv_vcodec_ops_t dcv_vcodec_mpeg1_ops;
 #if DCV_ENABLE_VCODEC_MP4
 extern const dcv_vcodec_ops_t dcv_vcodec_mp4_ops;
 #endif
+#if DCV_ENABLE_VCODEC_VQ
+extern const dcv_vcodec_ops_t dcv_vcodec_vq_ops;
+#endif
 
 /* Enabled audio codec descriptors (linked only when enabled). */
 #if DCV_ENABLE_ACODEC_WAV
