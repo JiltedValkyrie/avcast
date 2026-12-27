@@ -55,7 +55,7 @@ static int mp2_open_stream(dcv_acodec_t *a, const dcv_acodec_cfg_t *cfg) {
         mp2_close(a);
         return -1;
     }
-    a->sample_rate = (cfg && cfg->sample_rate > 0u) ? cfg->sample_rate : 48000u;
+    a->sample_rate = (cfg && cfg->sample_rate > 0u) ? cfg->sample_rate : 0u;
     a->channels = 2u;
     a->priv = p;
     return 0;

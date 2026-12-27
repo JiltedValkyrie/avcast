@@ -96,27 +96,29 @@ typedef struct mpeg1_priv {
     dcv_acodec_t       acodec;
     uint8_t            mp2_in[4096];
     uint8_t            has_audio;
+    uint8_t            rate_detected;
 } mpeg1_priv_t;
 
-static void mpeg1_pump_audio(mpeg1_priv_t *p, dcv_vcodec_t *v, int max_loops) {
-    int guard = 0;
-    if (!p->has_audio) return;
-    while (guard++ < max_loops) {
-        size_t n = dcv_mpegps_read_audio(&p->ps, p->mp2_in, sizeof(p->mp2_in));
-        if (n == 0u) break;
+static size_t mpeg1_pump_one(mpeg1_priv_t *p, dcv_vcodec_t *v, size_t max_in) {
+    size_t n;
+    if (!p->has_audio) return 0u;
+    if (max_in > sizeof(p->mp2_in)) max_in = sizeof(p->mp2_in);
+    n = dcv_mpegps_read_audio(&p->ps, p->mp2_in, max_in);
+    if (n == 0u) return 0u;
 #ifdef _arch_dreamcast
-        {
-            const uint64_t t0 = timer_us_gettime64();
-            dcv_acodec_feed(&p->acodec, p->mp2_in, n);
-            dcv_prof_add_adec(timer_us_gettime64() - t0);
-        }
-#else
+    {
+        const uint64_t t0 = timer_us_gettime64();
         dcv_acodec_feed(&p->acodec, p->mp2_in, n);
-#endif
-        if (p->acodec.sample_rate > 0u) {
-            v->audio_rate = p->acodec.sample_rate;
-        }
+        dcv_prof_add_adec(timer_us_gettime64() - t0);
     }
+#else
+    dcv_acodec_feed(&p->acodec, p->mp2_in, n);
+#endif
+    if (p->acodec.sample_rate > 0u) {
+        v->audio_rate = p->acodec.sample_rate;
+        p->rate_detected = 1u;
+    }
+    return n;
 }
 
 static bool mpeg1_probe(const char *path) {
@@ -141,13 +143,13 @@ static int mpeg1_open(dcv_vcodec_t *v, const char *path,
     p->dec.q4_ops = &g_mpeg1_q4_ops;
     sh4der_mpeg2_open_cb(&p->dec, dcv_mpegps_read_video, &p->ps, p->ps.file_size);
 
-    acfg.sample_rate = 48000u;
+    acfg.sample_rate = 0u;
     acfg.channels = 2u;
     acfg.extradata = NULL;
     acfg.extradata_size = 0u;
     if (dcv_acodec_open_stream(&p->acodec, DCV_ACODEC_MP2, &acfg) == 0) {
         p->has_audio = 1u;
-        v->audio_rate = p->acodec.sample_rate;
+        v->audio_rate = 44100u; /* Default until first MP2 frame reports true rate */
         v->audio_ch = p->acodec.channels;
         v->has_embedded_audio = 1u;
     }
@@ -190,16 +192,38 @@ static int mpeg1_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
         const uint64_t dec_us = (uint64_t)out->native_frame.decode_us;
         dcv_prof_add_vdec((dec_us > io_dt) ? (dec_us - io_dt) : 0ull);
     }
-    dcv_codec_fill_m2_frame(v, &p->dec, dcv_mpegps_video_pts_sec(&p->ps), out);
-    mpeg1_pump_audio(p, v, 8);
+    /* Use monotonic display-order frame time rather than read-ahead PES PTS
+       (which is buffered ~64 KB ahead in bitstream decode order I/P/B/B). */
+    dcv_codec_fill_m2_frame(v, &p->dec,
+                            (float)out->native_frame.frame_index /
+                                (p->dec.fps > 1.0f ? p->dec.fps : 24.0f),
+                            out);
+    /* Pump 1 KB chunks on startup until the first MP2 frame reveals the true
+       sample rate; subsequent audio stays compressed in ps->aud_ring (128 KB)
+       and is decoded on demand in mpeg1_read_audio_pcm() without overflowing. */
+    if (!p->rate_detected) {
+        int guard = 0;
+        while (!p->rate_detected && guard++ < 8) {
+            if (mpeg1_pump_one(p, v, 1024u) == 0u) break;
+        }
+    }
     return 1;
 }
 
 static size_t mpeg1_read_audio_pcm(dcv_vcodec_t *v, uint8_t *dst, size_t max_bytes) {
     mpeg1_priv_t *p = (mpeg1_priv_t *)v->priv;
-    if (!p || !p->has_audio) return 0u;
-    mpeg1_pump_audio(p, v, 16);
-    return dcv_acodec_read_pcm(&p->acodec, dst, max_bytes);
+    size_t got;
+    int guard = 0;
+    if (!p || !p->has_audio || max_bytes == 0u) return 0u;
+
+    /* Drain already-decoded PCM first, then pump 1 KB MP2 chunks strictly on
+       demand so the 128 KB PCM ring can never overflow during look-ahead. */
+    got = dcv_acodec_read_pcm(&p->acodec, dst, max_bytes);
+    while (got < max_bytes && guard++ < 32) {
+        if (mpeg1_pump_one(p, v, 1024u) == 0u) break;
+        got += dcv_acodec_read_pcm(&p->acodec, dst + got, max_bytes - got);
+    }
+    return got;
 }
 
 static int mpeg1_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {

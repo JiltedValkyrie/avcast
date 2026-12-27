@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define DCV_PS_IO_BUF_BYTES    65536u
-#define DCV_PS_AUD_RING_BYTES  65536u
+#define DCV_PS_AUD_RING_BYTES  131072u
 
 typedef struct dcv_mpegps {
     FILE     *fp;

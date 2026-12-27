@@ -476,6 +476,7 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
                                int *has_frame, float *avg_dec_ms_out,
                                float mode_fps_out[SH4DER_MPEG2_MODE_COUNT]) {
     const sh4der_mpeg2_entry_t *e;
+    uint32_t resumed_sec = 0u;
 
     if (g_pl.count == 0u || idx >= g_pl.count) {
         *has_frame = 0;
@@ -515,6 +516,7 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
             char tbuf[32];
             dcv_vcodec_seek_sec(&g_vcodec, (float)mark_sec, (float)e->duration_sec);
             g_play_sec = (float)mark_sec;
+            resumed_sec = mark_sec;
             snprintf(tbuf, sizeof(tbuf), "Resumed %02lu:%02lu",
                      (unsigned long)(mark_sec / 60u), (unsigned long)(mark_sec % 60u));
             show_toast(tbuf);
@@ -560,7 +562,7 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
         g_vid_pts_base_us = mf.has_pts ? mf.pts_us : 0ull;
         g_vid_pts_cur_us = g_vid_pts_base_us;
 
-        if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2) {
+        if ((g_vcodec.id == DCV_VCODEC_MPEG2 || g_vcodec.id == DCV_VCODEC_MPEG1) && m2) {
             const uint64_t pt0 = timer_us_gettime64();
             sh4der_mpeg2_frame_t tmp;
 #if DCV_RING_ENABLE
@@ -595,6 +597,7 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
                 }
             }
             sh4der_fault_beat(&g_fault_crumbs);
+            g_vid_has_pts = 0u;
         } else {
             /* Pre-roll VRAM YUV422 ring for native SH-4 H.264 (.MP4) and MPEG-1 (.MPG). */
             const uint64_t pt0 = timer_us_gettime64();
@@ -623,6 +626,15 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
         audio_open_embedded(g_vcodec.audio_rate, g_vcodec.audio_ch, audio_mode);
     } else {
         audio_open_wav(e->wav_path, audio_mode);
+        if (resumed_sec > 0u && e->duration_sec > 0u) {
+            const float ratio = shz_clampf((float)resumed_sec * shz_invf_fsrra((float)e->duration_sec),
+                                           0.0f, 0.99f);
+            audio_seek_ratio(ratio, (float)e->duration_sec);
+            g_wav_played_base = g_wav_played_bytes;
+            g_audio_clock_max_us = 0ull;
+            g_audio_got_any = 0;
+            g_audio_last_adv_us = timer_us_gettime64();
+        }
     }
     g_vid_frame_base = g_frame.frame_index;
     g_vid_time_base_us = timer_us_gettime64();
@@ -1216,7 +1228,8 @@ int main(void) {
                     }
                     g_vid_has_pts = 0u;
                     got = 1;
-                } else if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2 && g_ring.enabled && sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
+                } else if ((g_vcodec.id == DCV_VCODEC_MPEG2 || g_vcodec.id == DCV_VCODEC_MPEG1) &&
+                           m2 && g_ring.enabled && sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
                     /* 2. Pop from Main-RAM overflow ring, upload via SQ, and release immediately. */
                     sh4der_mpeg2_frame_t next_frame;
                     int32_t next_slot = -1;
@@ -1228,6 +1241,7 @@ int main(void) {
                         next_frame.cb = NULL;
                         next_frame.cr = NULL;
                         g_frame = next_frame;
+                        g_vid_has_pts = 0u;
                         got = 1;
                     }
                 } else if (!g_vcodec.eof) {
@@ -1402,13 +1416,24 @@ int main(void) {
         {
             sh4der_mpeg2_dec_t *m2 = dcv_vcodec_get_m2_dec(&g_vcodec);
             if (has_frame) {
-                const uint64_t now2 = timer_us_gettime64();
-                const uint64_t spare_us = (next_frame_us > now2) ? (next_frame_us - now2) : 0ull;
+                const float la_fps = (g_vcodec.fps > 1.0f) ? g_vcodec.fps : 25.0f;
+                const uint32_t la_period = (uint32_t)(1000000.0f / la_fps);
+                const uint64_t la_clock_us = get_audio_clock_us();
+                const uint64_t la_vid_us = g_vid_has_pts
+                    ? ((g_vid_pts_cur_us >= g_vid_pts_base_us)
+                           ? (g_vid_pts_cur_us - g_vid_pts_base_us)
+                           : 0ull)
+                    : ((g_frame.frame_index >= g_vid_frame_base)
+                           ? (uint64_t)(g_frame.frame_index - g_vid_frame_base) * (uint64_t)la_period
+                           : 0ull);
+                const uint64_t spare_us = (la_vid_us > la_clock_us)
+                                              ? (la_vid_us - la_clock_us)
+                                              : 0ull;
                 const uint64_t ahead_us = g_ring.decode_budget_us
                                               ? (uint64_t)g_ring.decode_budget_us
                                               : (uint64_t)DCV_RING_AHEAD_US;
 
-                if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2) {
+                if ((g_vcodec.id == DCV_VCODEC_MPEG2 || g_vcodec.id == DCV_VCODEC_MPEG1) && m2) {
                     /* 1. Promote oldest RAM-ring frame into free VRAM slot so VRAM ring never starves. */
                     if (sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
                         sh4der_mpeg2_ring_queued(&g_ring) > 0u) {

@@ -50,7 +50,7 @@ CODEC_BUDGETS = {
         "max_v_kbps": 1200,
         "maxrate_kbps": 1800,
         "bufsize_bits": 1835008,
-        "wav_hz": 22050,
+        "wav_hz": 44100,
     },
     "mpeg1": {
         "wide_w": 320, "wide_h": 180,
