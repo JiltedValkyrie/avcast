@@ -733,12 +733,13 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
     if (paused) {
         audio_pause();
     } else if (g_audio_active && g_snd_hnd != SND_STREAM_INVALID) {
-        snd_stream_volume(g_snd_hnd, g_volume);
-        snd_stream_start(g_snd_hnd, (int)g_wav_rate, (g_wav_ch == 2u) ? 1 : 0);
         g_wav_played_base = g_wav_played_bytes;
         g_audio_clock_max_us = 0ull;
         g_audio_got_any = 0;
+        g_audio_last_adv_us = timer_us_gettime64();
         g_audio_paused = 0;
+        snd_stream_volume(g_snd_hnd, g_volume);
+        snd_stream_start(g_snd_hnd, (int)g_wav_rate, (g_wav_ch == 2u) ? 1 : 0);
     }
 }
 
@@ -1203,14 +1204,14 @@ int main(void) {
                                      ? ((float)(now - g_last_tick_us) * 0.000001f)
                                      : 0.0f;
             const float fps = (g_vcodec.fps > 1.0f) ? g_vcodec.fps : 25.0f;
-            const uint32_t period = (uint32_t)(1000000.0f / fps);
+            const uint32_t period = (uint32_t)(1000000.0f / fps + 0.5f);
             const uint64_t clock_us = get_audio_clock_us();
             const uint64_t video_us = g_vid_has_pts
                 ? ((g_vid_pts_cur_us >= g_vid_pts_base_us)
                        ? (g_vid_pts_cur_us - g_vid_pts_base_us)
                        : 0ull)
                 : ((g_frame.frame_index >= g_vid_frame_base)
-                       ? (uint64_t)(g_frame.frame_index - g_vid_frame_base) * (uint64_t)period
+                       ? (uint64_t)(((double)(g_frame.frame_index - g_vid_frame_base) * 1000000.0) / (double)fps)
                        : 0ull);
             const int32_t lag_ms = (int32_t)(((int64_t)clock_us - (int64_t)video_us) / 1000);
             const uint32_t total_q = sh4der_mpeg2_pvr_ring_queued(&g_pvr) + sh4der_mpeg2_ring_queued(&g_ring);
@@ -1256,12 +1257,12 @@ int main(void) {
                 /* 1. Zero-copy pop straight from VRAM streaming ring (drop stale frames if lagging). */
                 if (sh4der_mpeg2_pvr_ring_pop(&g_pvr, &g_frame) > 0) {
                     int drop_guard = 0;
-                    while (lag_ms > 180 && sh4der_mpeg2_pvr_ring_queued(&g_pvr) > 0u &&
-                           drop_guard++ < 4) {
+                    while (lag_ms > 80 && sh4der_mpeg2_pvr_ring_queued(&g_pvr) > 0u &&
+                           drop_guard++ < 6) {
                         const uint64_t cur_vid_us = (g_frame.frame_index >= g_vid_frame_base)
-                            ? (uint64_t)(g_frame.frame_index - g_vid_frame_base) * (uint64_t)period
+                            ? (uint64_t)(((double)(g_frame.frame_index - g_vid_frame_base) * 1000000.0) / (double)fps)
                             : 0ull;
-                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 60000ll) break;
+                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 25000ll) break;
                         (void)sh4der_mpeg2_pvr_ring_pop(&g_pvr, &g_frame);
                     }
                     g_vid_has_pts = 0u;
@@ -1272,12 +1273,12 @@ int main(void) {
                     int32_t next_slot = -1;
                     if (sh4der_mpeg2_ring_pop(&g_ring, &next_frame, &next_slot) > 0) {
                         int drop_guard = 0;
-                        while (lag_ms > 180 && sh4der_mpeg2_ring_queued(&g_ring) > 0u &&
-                               drop_guard++ < 4) {
+                        while (lag_ms > 80 && sh4der_mpeg2_ring_queued(&g_ring) > 0u &&
+                               drop_guard++ < 6) {
                             const uint64_t cur_vid_us = (next_frame.frame_index >= g_vid_frame_base)
-                                ? (uint64_t)(next_frame.frame_index - g_vid_frame_base) * (uint64_t)period
+                                ? (uint64_t)(((double)(next_frame.frame_index - g_vid_frame_base) * 1000000.0) / (double)fps)
                                 : 0ull;
-                            if ((int64_t)clock_us - (int64_t)cur_vid_us <= 60000ll) break;
+                            if ((int64_t)clock_us - (int64_t)cur_vid_us <= 25000ll) break;
                             sh4der_mpeg2_ring_release(&g_ring, next_slot);
                             if (sh4der_mpeg2_ring_pop(&g_ring, &next_frame, &next_slot) <= 0) {
                                 next_slot = -1;
@@ -1297,17 +1298,17 @@ int main(void) {
                         }
                     }
                 } else if (!g_vcodec.eof) {
-                    /* 3. Direct multi-codec decode fallback (.M2V / .MPG / .MP4).
-                          When lagging > 220 ms, skip VRAM upload on stale frames to catch up. */
+                    /* 3. Direct multi-codec decode fallback (.M2V / .MPG / .MP4 / .VQV).
+                          When lagging > 100 ms, skip VRAM upload on stale frames to catch up. */
                     dcv_codec_frame_t mf;
                     int rc = dcv_vcodec_decode_video(&g_vcodec, &mf);
                     int skip_guard = 0;
                     if (g_audio_active) snd_stream_poll(g_snd_hnd);
-                    while (rc > 0 && lag_ms > 220 && skip_guard++ < 2 && !g_vcodec.eof) {
+                    while (rc > 0 && lag_ms > 100 && skip_guard++ < 3 && !g_vcodec.eof) {
                         const uint64_t cur_vid_us = (mf.frame_index >= g_vid_frame_base)
-                            ? (uint64_t)(mf.frame_index - g_vid_frame_base) * (uint64_t)period
+                            ? (uint64_t)(((double)(mf.frame_index - g_vid_frame_base) * 1000000.0) / (double)fps)
                             : 0ull;
-                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 120000ll) break;
+                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 35000ll) break;
                         rc = dcv_vcodec_decode_video(&g_vcodec, &mf);
                         if (g_audio_active) snd_stream_poll(g_snd_hnd);
                     }
