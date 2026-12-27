@@ -573,10 +573,10 @@ static void upload_vq_slot(sh4der_mpeg2_pvr_t *p, uint8_t slot,
                            const uint8_t *vq_data, size_t vq_bytes) {
     const uint64_t t0 = timer_us_gettime64();
     const size_t n = (vq_bytes <= p->vq_bytes) ? vq_bytes : p->vq_bytes;
-    void *dst = (void *)(((uintptr_t)p->vram_tex[slot] & 0x00ffffffu) | 0xa4000000u);
-    sq_lock(dst);
-    shz_sq_memcpy32(dst, vq_data, n & ~(size_t)31u);
-    void *sq_dst = sq_lock(dst);
+    void *dst = (void *)(((uintptr_t)p->vram_tex[slot] & 0x00ffffffu) | PVR_TA_TEX_MEM);
+    void *sq_dst;
+    pvr_wait_ready();
+    sq_dst = sq_lock(dst);
     shz_sq_memcpy32(sq_dst, vq_data, n & ~(size_t)31u);
     sq_unlock();
     p->prof_sq_us += (timer_us_gettime64() - t0);
