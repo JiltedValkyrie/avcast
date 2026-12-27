@@ -45,7 +45,7 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
         f"-DDCV_ENABLE_ACODEC_AAC={1 if en_aac else 0}",
     ]
     srcs = ["src/codecs/dcv_codec.c"]
-    dc_asm_srcs = []
+    dc_asm_srcs = ["src/mpeg2/sh4_mpeg2_asm.S"]
     if "mpeg2" in vcodecs:
         srcs.append("src/codecs/video/dcv_vcodec_mpeg2.c")
     if "mpeg1" in vcodecs:

@@ -71,8 +71,8 @@ static const uint8_t g_dc_scale[6] = { 10, 11, 13, 14, 16, 18 };
 
 void h264_luma_dc_dequant_idct(int16_t *out16, const int16_t *in16, int qp) {
     int32_t tmp[16];
-    const int qmul = (int)g_dc_scale[qp % 6];
-    const int qdiv = qp / 6;
+    const int qmul = (int)g_dc_scale[g_h264_qp_mod6[qp]];
+    const int qdiv = (int)g_h264_qp_div6[qp];
     int i;
     for (i = 0; i < 4; i++) {
         const int32_t z0 = in16[i * 4 + 0] + in16[i * 4 + 2];
@@ -107,8 +107,8 @@ void h264_luma_dc_dequant_idct(int16_t *out16, const int16_t *in16, int qp) {
 }
 
 void h264_chroma_dc_dequant_idct(int16_t *out4, const int16_t *in4, int qp) {
-    const int qmul = (int)g_dc_scale[qp % 6];
-    const int qdiv = qp / 6;
+    const int qmul = (int)g_dc_scale[g_h264_qp_mod6[qp]];
+    const int qdiv = (int)g_h264_qp_div6[qp];
     const int32_t a = in4[0] + in4[1];
     const int32_t b = in4[0] - in4[1];
     const int32_t c = in4[2] + in4[3];
@@ -465,6 +465,9 @@ static void mc_qpel_v(uint8_t *dst, int dst_stride,
 static void mc_qpel_hv(uint8_t *dst, int dst_stride,
                        const uint8_t *src, int src_stride, int w, int h) {
     int16_t tmp[21 * 16]; /* max h=16 -> 21 rows, max w=16 */
+#ifdef _arch_dreamcast
+    sh4_h264_qpel_hv_asm(dst, src, dst_stride, src_stride, w, h, tmp);
+#else
     int y, x;
     for (y = 0; y < h + 5; y++) {
         const uint8_t *s = src + (y - 2) * src_stride;
@@ -481,11 +484,15 @@ static void mc_qpel_hv(uint8_t *dst, int dst_stride,
                                       t[x + 16], t[x + 32], t[x + 48]) + 512) >> 10);
         }
     }
+#endif
 }
 
 static void mc_avg2(uint8_t *dst, int dst_stride,
                     const uint8_t *a, int a_stride,
                     const uint8_t *b, int b_stride, int w, int h) {
+#ifdef _arch_dreamcast
+    sh4_h264_avg2_asm(dst, a, b, dst_stride, a_stride, b_stride, w, h);
+#else
     int y, x;
     for (y = 0; y < h; y++) {
         uint8_t *d = dst + y * dst_stride;
@@ -495,6 +502,7 @@ static void mc_avg2(uint8_t *dst, int dst_stride,
             d[x] = (uint8_t)(((uint32_t)pa[x] + (uint32_t)pb[x] + 1u) >> 1);
         }
     }
+#endif
 }
 
 void h264_mc_luma(uint8_t *dst, int dst_stride,

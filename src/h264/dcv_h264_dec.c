@@ -56,9 +56,12 @@ static const uint8_t g_chroma_qp[52] = {
     39, 39, 39, 39
 };
 
+/* Zero-divide wrap into [0..51] (replaces 40-cycle % 52 on SH-4) */
 static inline int wrap_qp(int qp, int delta) {
-    int r = (qp + delta) % 52;
-    return (r < 0) ? (r + 52) : r;
+    int r = ksma_clamp_i32(qp, 0, 51) + ksma_clamp_i32(delta, -52, 52);
+    if (r < 0) r += 52;
+    else if (r >= 52) r -= 52;
+    return r;
 }
 
 static inline int16_t median3_i16(int16_t a, int16_t b, int16_t c) {
@@ -1056,40 +1059,44 @@ static int decode_slice(dcv_h264_dec_t *dec, const uint8_t *nal, size_t len,
     total_mbs = dec->mb_w * dec->mb_h;
     if (first_mb >= total_mbs) return -1;
     mb_idx = first_mb;
+    {
+        uint32_t mb_x = first_mb % dec->mb_w;
+        uint32_t mb_y = first_mb / dec->mb_w;
 
-    while (mb_idx < total_mbs) {
-        if (slice_type == 0u) {
-            uint32_t skip_run = bs_ue(&bs);
-            while (skip_run > 0u && mb_idx < total_mbs) {
-                decode_mb_p_skip(dec, pic, mb_idx % dec->mb_w, mb_idx / dec->mb_w);
-                mb_idx++;
-                skip_run--;
-            }
-            if (mb_idx >= total_mbs) break;
-            /* Check for RBSP trailing bits after trailing P_Skip run */
-            if (bs.byte_pos >= bs.len && bs.bits_left <= 8) {
-                if (bs.bits_left <= 0) break;
-                {
-                    uint32_t rem = bs_show(&bs, bs.bits_left);
-                    if (rem == (1u << (bs.bits_left - 1))) break;
+        while (mb_idx < total_mbs) {
+            if (slice_type == 0u) {
+                uint32_t skip_run = bs_ue(&bs);
+                while (skip_run > 0u && mb_idx < total_mbs) {
+                    decode_mb_p_skip(dec, pic, mb_x, mb_y);
+                    mb_idx++;
+                    if (++mb_x == dec->mb_w) { mb_x = 0u; mb_y++; }
+                    skip_run--;
+                }
+                if (mb_idx >= total_mbs) break;
+                /* Check for RBSP trailing bits after trailing P_Skip run */
+                if (bs.byte_pos >= bs.len && bs.bits_left <= 8) {
+                    if (bs.bits_left <= 0) break;
+                    {
+                        uint32_t rem = bs_show(&bs, bs.bits_left);
+                        if (rem == (1u << (bs.bits_left - 1))) break;
+                    }
                 }
             }
-        }
 
-        {
-            const uint32_t mb_x = mb_idx % dec->mb_w;
-            const uint32_t mb_y = mb_idx / dec->mb_w;
-            uint32_t mb_type = bs_ue(&bs);
-            int rc;
-            if (slice_type == 2u) {
-                rc = decode_mb_intra(dec, &bs, pic, mb_x, mb_y, mb_type, &cur_qp);
-            } else if (mb_type >= 5u) {
-                rc = decode_mb_intra(dec, &bs, pic, mb_x, mb_y, mb_type - 5u, &cur_qp);
-            } else {
-                rc = decode_mb_inter(dec, &bs, pic, mb_x, mb_y, mb_type, num_refs_l0, &cur_qp);
+            {
+                uint32_t mb_type = bs_ue(&bs);
+                int rc;
+                if (slice_type == 2u) {
+                    rc = decode_mb_intra(dec, &bs, pic, mb_x, mb_y, mb_type, &cur_qp);
+                } else if (mb_type >= 5u) {
+                    rc = decode_mb_intra(dec, &bs, pic, mb_x, mb_y, mb_type - 5u, &cur_qp);
+                } else {
+                    rc = decode_mb_inter(dec, &bs, pic, mb_x, mb_y, mb_type, num_refs_l0, &cur_qp);
+                }
+                if (rc != 0) return -1;
+                mb_idx++;
+                if (++mb_x == dec->mb_w) { mb_x = 0u; mb_y++; }
             }
-            if (rc != 0) return -1;
-            mb_idx++;
         }
     }
 

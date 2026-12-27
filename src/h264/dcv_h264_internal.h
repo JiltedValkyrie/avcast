@@ -12,6 +12,7 @@
 
 #include "dcv_h264.h"
 #include "sh4der_mpeg2.h"
+#include <ksma_block2d.h>
 #include <ksma_fill.h>
 #include <sh4zam/shz_sh4zam.h>
 
@@ -108,14 +109,31 @@ static inline int32_t bs_se(h264_bs_t *bs) {
 }
 
 static inline uint8_t h264_clip_u8(int32_t v) {
-    if ((uint32_t)v > 255u) return (v < 0) ? 0u : 255u;
-    return (uint8_t)v;
+    return (uint8_t)ksma_clamp_i32(v, 0, 255);
 }
 
 static inline void h264_fill_u8(uint8_t *dst, uint8_t val, size_t n) {
-    size_t i;
-    for (i = 0u; i < n; i++) dst[i] = val;
+    if (n >= 8u && (((uintptr_t)dst | n) & 7u) == 0u) {
+        shz_memset8(dst, (uint64_t)val * 0x0101010101010101ull, n);
+        return;
+    }
+    {
+        size_t i;
+        for (i = 0u; i < n; i++) dst[i] = val;
+    }
 }
+
+/* Zero-divide QP lookup tables (avoids 40-cycle __sdivsi3_i4i on SH-4) */
+static const uint8_t g_h264_qp_div6[52] = {
+    0,0,0,0,0,0, 1,1,1,1,1,1, 2,2,2,2,2,2, 3,3,3,3,3,3,
+    4,4,4,4,4,4, 5,5,5,5,5,5, 6,6,6,6,6,6, 7,7,7,7,7,7,
+    8,8,8,8
+};
+static const uint8_t g_h264_qp_mod6[52] = {
+    0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5,
+    0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5, 0,1,2,3,4,5,
+    0,1,2,3
+};
 
 /* ======================================================================== */
 /* SPS / PPS / DPB / Decoder Context                                        */
@@ -224,6 +242,9 @@ void sh4_h264_idct4x4_add_asm(uint8_t *dst, int stride, int16_t *block);
 void sh4_h264_idct4x4_dc_add_asm(uint8_t *dst, int stride, int32_t dc_val);
 void sh4_h264_qpel_h_asm(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int w, int h);
 void sh4_h264_qpel_v_asm(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int w, int h);
+void sh4_h264_qpel_hv_asm(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int w, int h, int16_t *tmp);
+void sh4_h264_avg2_asm(uint8_t *dst, const uint8_t *a, const uint8_t *b,
+                       int dst_stride, int a_stride, int b_stride, int w, int h);
 void sh4_h264_mc_copy_asm(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride, int w, int h);
 void sh4_h264_chroma_mc_asm(uint8_t *dst, const uint8_t *src, int dst_stride, int src_stride,
                             int w, int h, uint32_t abcd);

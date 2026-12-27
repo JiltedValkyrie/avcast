@@ -21,6 +21,15 @@
 
 #ifdef _arch_dreamcast
 #include <arch/timer.h>
+extern void sh4_m2_block8x8_store_u8_asm(uint8_t *dst, int stride, const int16_t *blk);
+extern void sh4_m2_block8x8_add_u8_asm(uint8_t *dst, int stride, const int16_t *blk);
+extern void sh4_m2_pack_yuv420_mb_row_asm(uint8_t *dst_mb,
+                                          const uint8_t *y_row,
+                                          const uint8_t *cb_row,
+                                          const uint8_t *cr_row,
+                                          uint32_t y_stride,
+                                          uint32_t c_stride,
+                                          uint32_t mb_w);
 #endif
 
 /* ======================================================================== */
@@ -1005,12 +1014,21 @@ static void emit_mb_sw_yuv(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
     bool avg = false;
 
     if (is_intra) {
+#ifdef _arch_dreamcast
+        sh4_m2_block8x8_store_u8_asm(dst->y.data  + ly * (int)dst->y.stride  + lx,     (int)dst->y.stride,  blocks[0]);
+        sh4_m2_block8x8_store_u8_asm(dst->y.data  + ly * (int)dst->y.stride  + lx + 8, (int)dst->y.stride,  blocks[1]);
+        sh4_m2_block8x8_store_u8_asm(dst->y.data  + (ly + 8) * (int)dst->y.stride + lx,     (int)dst->y.stride, blocks[2]);
+        sh4_m2_block8x8_store_u8_asm(dst->y.data  + (ly + 8) * (int)dst->y.stride + lx + 8, (int)dst->y.stride, blocks[3]);
+        sh4_m2_block8x8_store_u8_asm(dst->cb.data + cy * (int)dst->cb.stride + cx,     (int)dst->cb.stride, blocks[4]);
+        sh4_m2_block8x8_store_u8_asm(dst->cr.data + cy * (int)dst->cr.stride + cx,     (int)dst->cr.stride, blocks[5]);
+#else
         ksma_block8x8_store_u8(&dst->y,  lx,     ly,     blocks[0]);
         ksma_block8x8_store_u8(&dst->y,  lx + 8, ly,     blocks[1]);
         ksma_block8x8_store_u8(&dst->y,  lx,     ly + 8, blocks[2]);
         ksma_block8x8_store_u8(&dst->y,  lx + 8, ly + 8, blocks[3]);
         ksma_block8x8_store_u8(&dst->cb, cx,     cy,     blocks[4]);
         ksma_block8x8_store_u8(&dst->cr, cx,     cy,     blocks[5]);
+#endif
         return;
     }
 
@@ -1024,12 +1042,21 @@ static void emit_mb_sw_yuv(sh4der_mpeg2_dec_t *dec, const ksma_yuv420_t *dst,
         ksma_mc_yuv420_mb(dst, &bwd, mb_x, mb_y, dec->pmv[0][1][0], dec->pmv[0][1][1], avg);
     }
 
+#ifdef _arch_dreamcast
+    if (cbp & 0x20) sh4_m2_block8x8_add_u8_asm(dst->y.data  + ly * (int)dst->y.stride  + lx,     (int)dst->y.stride,  blocks[0]);
+    if (cbp & 0x10) sh4_m2_block8x8_add_u8_asm(dst->y.data  + ly * (int)dst->y.stride  + lx + 8, (int)dst->y.stride,  blocks[1]);
+    if (cbp & 0x08) sh4_m2_block8x8_add_u8_asm(dst->y.data  + (ly + 8) * (int)dst->y.stride + lx,     (int)dst->y.stride, blocks[2]);
+    if (cbp & 0x04) sh4_m2_block8x8_add_u8_asm(dst->y.data  + (ly + 8) * (int)dst->y.stride + lx + 8, (int)dst->y.stride, blocks[3]);
+    if (cbp & 0x02) sh4_m2_block8x8_add_u8_asm(dst->cb.data + cy * (int)dst->cb.stride + cx,     (int)dst->cb.stride, blocks[4]);
+    if (cbp & 0x01) sh4_m2_block8x8_add_u8_asm(dst->cr.data + cy * (int)dst->cr.stride + cx,     (int)dst->cr.stride, blocks[5]);
+#else
     if (cbp & 0x20) ksma_block8x8_add_u8(&dst->y,  lx,     ly,     blocks[0]);
     if (cbp & 0x10) ksma_block8x8_add_u8(&dst->y,  lx + 8, ly,     blocks[1]);
     if (cbp & 0x08) ksma_block8x8_add_u8(&dst->y,  lx,     ly + 8, blocks[2]);
     if (cbp & 0x04) ksma_block8x8_add_u8(&dst->y,  lx + 8, ly + 8, blocks[3]);
     if (cbp & 0x02) ksma_block8x8_add_u8(&dst->cb, cx,     cy,     blocks[4]);
     if (cbp & 0x01) ksma_block8x8_add_u8(&dst->cr, cx,     cy,     blocks[5]);
+#endif
 }
 
 static void decode_slice(sh4der_mpeg2_dec_t *dec, uint8_t start_code,
@@ -1389,7 +1416,8 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
 
         parse_picture_header(dec);
         if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B &&
-            dec->b_quality >= SH4DER_MPEG2_Q_SKIP_B) {
+            dec->b_quality >= SH4DER_MPEG2_Q_SKIP_B &&
+            (dec->display_index & 1u) != 0u) {
             dec->display_index++;
             continue;
         }
@@ -1450,11 +1478,33 @@ void sh4der_mpeg2_pack_yuv420_mb_row(uint8_t *dst_mb,
                                      uint32_t mb_w,
                                      uint32_t mb_h,
                                      uint32_t mb_y) {
+#ifdef _arch_dreamcast
+    const uint32_t y_stride = mb_w * 16u;
+    const uint32_t c_stride = mb_w * 8u;
+    const uint32_t active_w = (mb_w < dst_mb_w) ? mb_w : dst_mb_w;
+    (void)mb_h;
+    if (active_w > 0u) {
+        sh4_m2_pack_yuv420_mb_row_asm(dst_mb,
+                                      y_plane  + (size_t)(mb_y * 16u) * y_stride,
+                                      cb_plane + (size_t)(mb_y * 8u)  * c_stride,
+                                      cr_plane + (size_t)(mb_y * 8u)  * c_stride,
+                                      y_stride, c_stride, active_w);
+    }
+    if (dst_mb_w > active_w) {
+        uint32_t mx;
+        for (mx = active_w; mx < dst_mb_w; mx++) {
+            uint8_t *mb = dst_mb + (size_t)mx * KSMA_PVR_YUV_MB_BYTES;
+            shz_memset8(mb,        0x8080808080808080ull, 128u);
+            shz_memset8(mb + 128u, 0x1010101010101010ull, 256u);
+        }
+    }
+#else
     const ksma_yuv420_t src = ksma_yuv420_make((uint8_t *)y_plane,
                                                (uint8_t *)cb_plane,
                                                (uint8_t *)cr_plane,
                                                mb_w * 16u, mb_h * 16u);
     ksma_yuv420_pack_pvr_mb_row(dst_mb, dst_mb_w, &src, mb_w, mb_y);
+#endif
 }
 
 /* ======================================================================== */

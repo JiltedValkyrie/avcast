@@ -230,6 +230,37 @@ _sh4_h264_idct4x4_dc_add_asm:
 _sh4_h264_mc_copy_asm:
     mov.l   @(0, r15), r2       ! r2 = w
     mov.l   @(4, r15), r3       ! r3 = h
+    ! Check 4-byte alignment of dst, src, dst_stride, src_stride, w
+    mov     r4, r0
+    or      r5, r0
+    or      r6, r0
+    or      r7, r0
+    or      r2, r0
+    tst     #3, r0
+    bf      .Lcp_byte_setup
+
+    ! --- Fast 32-bit aligned path (4 pixels/iter) ---
+    sub     r2, r6              ! r6 = dst_stride - w
+    sub     r2, r7              ! r7 = src_stride - w
+    shlr2   r2                  ! r2 = w / 4
+.Lcp_l_row:
+    mov     r2, r1
+.Lcp_l_px:
+    mov.l   @r5+, r0
+    mov.l   r0, @r4
+    dt      r1
+    bf.s    .Lcp_l_px
+    add     #4, r4              ! delay: dst += 4
+
+    add     r6, r4
+    dt      r3
+    bf.s    .Lcp_l_row
+    add     r7, r5              ! delay: src += src_stride - w
+
+    rts
+    nop
+
+.Lcp_byte_setup:
     sub     r2, r6              ! r6 = dst_stride - w
     sub     r2, r7              ! r7 = src_stride - w
     shlr    r2                  ! r2 = w / 2 (copy 2 bytes per iter)
@@ -558,3 +589,281 @@ _sh4_h264_chroma_mc_asm:
     mov.l   @r15+, r9
     rts
     mov.l   @r15+, r8           ! delay: restore r8
+
+
+! ============================================================================
+! 7. void sh4_h264_qpel_hv_asm(uint8_t *dst, const uint8_t *src,
+!                              int dst_stride, int src_stride,
+!                              int w, int h, int16_t *tmp)
+!    Two-pass 6-tap HV filter:
+!      Pass 1: horizontal 6-tap on (h+5) rows -> int16_t tmp[(h+5)*16] (stride 32B)
+!      Pass 2: column-major vertical 6-tap on tmp -> dst (+512 >> 10, clip [0..255])
+! ============================================================================
+    .section .text._sh4_h264_qpel_hv_asm, "ax", %progbits
+    .globl _sh4_h264_qpel_hv_asm
+    .align 5
+_sh4_h264_qpel_hv_asm:
+    mov.l   r8,  @-r15
+    mov.l   r9,  @-r15
+    mov.l   r10, @-r15
+    mov.l   r11, @-r15
+    mov.l   r12, @-r15
+    mov.l   r13, @-r15
+    mov.l   r14, @-r15          ! 7 regs pushed = 28 bytes
+
+    mov.l   @(28, r15), r14     ! w
+    mov.l   @(32, r15), r1      ! h
+    mov.l   @(36, r15), r2      ! tmp
+    ! Local stack frame (20 bytes):
+    ! @(0,r15)  = loop_rem (Pass 1: h+5 rows; Pass 2: w cols)
+    ! @(4,r15)  = dst_base
+    ! @(8,r15)  = dst_stride
+    ! @(12,r15) = tmp_base
+    ! @(16,r15) = h
+    mov.l   r1, @-r15           ! @(16,r15) = h
+    mov.l   r2, @-r15           ! @(12,r15) = tmp_base
+    mov.l   r6, @-r15           ! @(8,r15)  = dst_stride
+    mov.l   r4, @-r15           ! @(4,r15)  = dst_base
+    add     #5, r1
+    mov.l   r1, @-r15           ! @(0,r15)  = h + 5
+
+    ! --- Pass 1: Horizontal 6-tap (uint8 -> int16 tmp, row stride 32 bytes) ---
+    sub     r7, r5
+    sub     r7, r5
+    add     #-2, r5             ! r5 = src - 2*src_stride - 2
+    mov     r14, r0
+    add     #5, r0
+    sub     r0, r7              ! r7 = src_stride - (w + 5)
+    mov     #32, r6
+    sub     r14, r6
+    sub     r14, r6             ! r6 = 32 - 2*w (tmp row step)
+    mov     r2, r4              ! r4 = tmp write ptr
+.Lqhv_h_row:
+    mov.b   @r5+, r9
+    extu.b  r9, r9
+    mov.b   @r5+, r10
+    extu.b  r10, r10
+    mov.b   @r5+, r11
+    extu.b  r11, r11
+    mov.b   @r5+, r12
+    extu.b  r12, r12
+    mov.b   @r5+, r13
+    extu.b  r13, r13
+
+    mov     r14, r3             ! r3 = w
+.Lqhv_h_px:
+    mov     r9,  r8
+    mov     r10, r9
+    mov     r11, r10
+    mov     r12, r11
+    mov     r13, r12
+    mov.b   @r5+, r13
+    extu.b  r13, r13
+
+    mov     r10, r0
+    add     r11, r0
+    shll2   r0
+    mov     r9, r1
+    add     r12, r1
+    sub     r1, r0
+    mov     r0, r1
+    shll2   r1
+    add     r1, r0
+    add     r8, r0
+    add     r13, r0
+    mov.w   r0, @r4
+    dt      r3
+    bf.s    .Lqhv_h_px
+    add     #2, r4              ! delay: tmp += 2 bytes (1 int16)
+
+    add     r6, r4              ! tmp += 32 - 2*w
+    add     r7, r5              ! src += src_stride - (w + 5)
+    mov.l   @(0, r15), r3
+    dt      r3
+    bf.s    .Lqhv_h_row
+    mov.l   r3, @(0, r15)       ! delay: store remaining rows
+
+    ! --- Pass 2: Column-major vertical 6-tap (int16 tmp -> uint8 dst) ---
+    mov.l   r14, @(0, r15)      ! @(0,r15) = w (column counter)
+    mov.l   @(8, r15), r6       ! r6 = dst_stride
+    mov     #2, r7
+    shll8   r7                  ! r7 = 512 (rounding offset)
+    mov     #-1, r14
+    extu.b  r14, r14            ! r14 = 255
+.Lqhv_v_col:
+    mov.l   @(4, r15),  r4      ! r4 = dst col ptr
+    mov.l   @(12, r15), r5      ! r5 = tmp col ptr
+
+    mov.w   @r5, r9
+    add     #32, r5
+    mov.w   @r5, r10
+    add     #32, r5
+    mov.w   @r5, r11
+    add     #32, r5
+    mov.w   @r5, r12
+    add     #32, r5
+    mov.w   @r5, r13
+    add     #32, r5
+
+    mov.l   @(16, r15), r3      ! r3 = h
+.Lqhv_v_px:
+    mov     r9,  r8
+    mov     r10, r9
+    mov     r11, r10
+    mov     r12, r11
+    mov     r13, r12
+    mov.w   @r5, r13
+    add     #32, r5
+
+    mov     r10, r0
+    add     r11, r0
+    shll2   r0
+    mov     r9, r1
+    add     r12, r1
+    sub     r1, r0
+    mov     r0, r1
+    shll2   r1
+    add     r1, r0
+    add     r8, r0
+    add     r13, r0
+    add     r7, r0              ! + 512
+    mov     #-10, r2
+    shad    r2, r0              ! >> 10 (signed)
+
+    cmp/pz  r0
+    bt      1f
+    mov     #0, r0
+1:  cmp/hi  r14, r0
+    bf      2f
+    mov     r14, r0
+2:  mov.b   r0, @r4
+    dt      r3
+    bf.s    .Lqhv_v_px
+    add     r6, r4              ! delay: dst += dst_stride
+
+    mov.l   @(4, r15), r0
+    add     #1, r0
+    mov.l   r0, @(4, r15)
+    mov.l   @(12, r15), r1
+    add     #2, r1
+    mov.l   r1, @(12, r15)
+
+    mov.l   @(0, r15), r3
+    dt      r3
+    bf.s    .Lqhv_v_col
+    mov.l   r3, @(0, r15)       ! delay: store remaining cols
+
+    add     #20, r15
+    mov.l   @r15+, r14
+    mov.l   @r15+, r13
+    mov.l   @r15+, r12
+    mov.l   @r15+, r11
+    mov.l   @r15+, r10
+    mov.l   @r15+, r9
+    rts
+    mov.l   @r15+, r8           ! delay: restore r8
+
+
+! ============================================================================
+! 8. void sh4_h264_avg2_asm(uint8_t *dst, const uint8_t *a, const uint8_t *b,
+!                           int dst_stride, int a_stride, int b_stride,
+!                           int w, int h)
+!    Exact (a + b + 1) >> 1 with 4-pixel SWAR fast path when 4-byte aligned.
+! ============================================================================
+    .section .text._sh4_h264_avg2_asm, "ax", %progbits
+    .globl _sh4_h264_avg2_asm
+    .align 5
+_sh4_h264_avg2_asm:
+    mov.l   r8,  @-r15
+    mov.l   r9,  @-r15
+    mov.l   r10, @-r15
+    mov.l   r11, @-r15
+    mov.l   r12, @-r15          ! 5 regs pushed = 20 bytes
+
+    mov.l   @(20, r15), r8      ! a_stride
+    mov.l   @(24, r15), r9      ! b_stride
+    mov.l   @(28, r15), r10     ! w
+    mov.l   @(32, r15), r11     ! h
+
+    ! Check 4-byte alignment of dst, a, b, strides, and w
+    mov     r4, r0
+    or      r5, r0
+    or      r6, r0
+    or      r7, r0
+    or      r8, r0
+    or      r9, r0
+    or      r10, r0
+    tst     #3, r0
+    bf      .Lavg_byte
+
+    ! --- Fast SWAR 4-pixels-at-a-time path ---
+    ! out = (a | b) - (((a ^ b) & 0xfefefefe) >> 1)
+    mov.l   .Lswar_mask, r12
+    sub     r10, r7             ! dst_step
+    sub     r10, r8             ! a_step
+    sub     r10, r9             ! b_step
+    shlr2   r10                 ! w / 4
+.Lavg_sw_row:
+    mov     r10, r3
+.Lavg_sw_px:
+    mov.l   @r5+, r0            ! a (4 bytes)
+    mov.l   @r6+, r1            ! b (4 bytes)
+    mov     r0, r2
+    or      r1, r2              ! r2 = a | b
+    xor     r1, r0              ! r0 = a ^ b
+    and     r12, r0             ! r0 = (a ^ b) & 0xfefefefe
+    shlr    r0                  ! r0 >>= 1
+    sub     r0, r2              ! r2 = (a | b) - (((a ^ b) & 0xfefefefe) >> 1)
+    mov.l   r2, @r4
+    dt      r3
+    bf.s    .Lavg_sw_px
+    add     #4, r4              ! delay: dst += 4
+
+    add     r7, r4
+    add     r8, r5
+    dt      r11
+    bf.s    .Lavg_sw_row
+    add     r9, r6              ! delay: b += b_step
+
+    mov.l   @r15+, r12
+    mov.l   @r15+, r11
+    mov.l   @r15+, r10
+    mov.l   @r15+, r9
+    rts
+    mov.l   @r15+, r8           ! delay: restore r8
+
+.Lavg_byte:
+    sub     r10, r7             ! dst_step
+    sub     r10, r8             ! a_step
+    sub     r10, r9             ! b_step
+.Lavg_b_row:
+    mov     r10, r3
+.Lavg_b_px:
+    mov.b   @r5+, r0
+    extu.b  r0, r0
+    mov.b   @r6+, r1
+    extu.b  r1, r1
+    add     r1, r0
+    add     #1, r0
+    shlr    r0
+    mov.b   r0, @r4
+    dt      r3
+    bf.s    .Lavg_b_px
+    add     #1, r4              ! delay: dst++
+
+    add     r7, r4
+    add     r8, r5
+    dt      r11
+    bf.s    .Lavg_b_row
+    add     r9, r6              ! delay: b += b_step
+
+    mov.l   @r15+, r12
+    mov.l   @r15+, r11
+    mov.l   @r15+, r10
+    mov.l   @r15+, r9
+    rts
+    mov.l   @r15+, r8           ! delay: restore r8
+
+    .align 2
+.Lswar_mask:
+    .long   0xfefefefe

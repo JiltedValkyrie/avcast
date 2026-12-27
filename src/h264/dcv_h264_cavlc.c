@@ -10,12 +10,54 @@
 #include "dcv_h264_internal.h"
 
 typedef struct vlc_entry {
-    uint8_t len;
-    uint8_t sym;   /* packed: coeff_token = (tc << 2) | t1; zeros/run = value */
+    uint8_t  len;
+    uint8_t  sym;   /* packed: coeff_token = (tc << 2) | t1; zeros/run = value */
     uint16_t code;
 } vlc_entry_t;
 
-/* Compact VLC decoder: matches MSB-aligned code against bit stream. */
+/* O(1) fast lookup tables (built once on first call, ~4.2 KB total in BSS).
+   Entry format: uint16_t = (len << 8) | sym; 0 means fallback to linear scan. */
+static uint8_t  g_cavlc_lut_ready;
+static uint16_t g_ct_lut[3][256];      /* 8-bit fast LUT for coeff_token nC 0..7 */
+static uint16_t g_ct_cdc_lut[64];      /* 6-bit fast LUT for chroma DC coeff_token */
+static uint16_t g_tz_lut[15][64];      /* 6-bit fast LUT for 4x4 total_zeros */
+static uint16_t g_rb_lut[7][16];       /* 4-bit fast LUT for run_before */
+
+static void build_lut_u8(uint16_t *lut, int lut_bits,
+                         const uint8_t *lens, const uint8_t *codes, int count) {
+    int i;
+    const int lut_sz = 1 << lut_bits;
+    for (i = 0; i < lut_sz; i++) lut[i] = 0u;
+    for (i = 0; i < count; i++) {
+        const int len = lens[i];
+        if (len > 0 && len <= lut_bits) {
+            const int fill = 1 << (lut_bits - len);
+            const int base = (int)codes[i] << (lut_bits - len);
+            const uint16_t val = (uint16_t)((len << 8) | i);
+            int k;
+            for (k = 0; k < fill; k++) lut[base + k] = val;
+        }
+    }
+}
+
+static void build_lut_vlc(uint16_t *lut, int lut_bits,
+                          const vlc_entry_t *tab, int count) {
+    int i;
+    const int lut_sz = 1 << lut_bits;
+    for (i = 0; i < lut_sz; i++) lut[i] = 0u;
+    for (i = 0; i < count; i++) {
+        const int len = tab[i].len;
+        if (len > 0 && len <= lut_bits) {
+            const int fill = 1 << (lut_bits - len);
+            const int base = (int)tab[i].code << (lut_bits - len);
+            const uint16_t val = (uint16_t)((len << 8) | tab[i].sym);
+            int k;
+            for (k = 0; k < fill; k++) lut[base + k] = val;
+        }
+    }
+}
+
+/* Compact fallback VLC decoder for rare long codes (> LUT width). */
 static int vlc_decode(h264_bs_t *bs, const vlc_entry_t *tab, int count) {
     uint32_t bits = bs_show(bs, 16);
     int i;
@@ -113,9 +155,17 @@ static int decode_coeff_token(h264_bs_t *bs, int nC, int *tc_out, int *t1_out) {
     }
     bits = bs_show(bs, 16);
     if (nC == -1) {
+        const uint16_t fast = g_ct_cdc_lut[bits >> 10];
+        if (fast != 0u) {
+            const int sym = fast & 0xffu;
+            bs_skip(bs, fast >> 8);
+            *tc_out = sym >> 2;
+            *t1_out = sym & 3;
+            return 0;
+        }
         for (i = 0; i < 20; i++) {
             const int len = g_ct_cdc_len[i];
-            if (len > 0 && (bits >> (16 - len)) == g_ct_cdc_bits[i]) {
+            if (len > 6 && (bits >> (16 - len)) == g_ct_cdc_bits[i]) {
                 bs_skip(bs, len);
                 *tc_out = i >> 2;
                 *t1_out = i & 3;
@@ -126,15 +176,25 @@ static int decode_coeff_token(h264_bs_t *bs, int nC, int *tc_out, int *t1_out) {
     }
     {
         const int tbl = (nC < 2) ? 0 : ((nC < 4) ? 1 : 2);
-        const uint8_t *lens = g_ct_len[tbl];
-        const uint8_t *code = g_ct_bits[tbl];
-        for (i = 0; i < 68; i++) {
-            const int len = lens[i];
-            if (len > 0 && (bits >> (16 - len)) == code[i]) {
-                bs_skip(bs, len);
-                *tc_out = i >> 2;
-                *t1_out = i & 3;
-                return 0;
+        const uint16_t fast = g_ct_lut[tbl][bits >> 8];
+        if (fast != 0u) {
+            const int sym = fast & 0xffu;
+            bs_skip(bs, fast >> 8);
+            *tc_out = sym >> 2;
+            *t1_out = sym & 3;
+            return 0;
+        }
+        {
+            const uint8_t *lens = g_ct_len[tbl];
+            const uint8_t *code = g_ct_bits[tbl];
+            for (i = 0; i < 68; i++) {
+                const int len = lens[i];
+                if (len > 8 && (bits >> (16 - len)) == code[i]) {
+                    bs_skip(bs, len);
+                    *tc_out = i >> 2;
+                    *t1_out = i & 3;
+                    return 0;
+                }
             }
         }
     }
@@ -239,12 +299,29 @@ static const uint8_t g_dequant4x4[6][16] = {
     { 18,23,18,23, 23,29,23,29, 18,23,18,23, 23,29,23,29 }
 };
 
+static void cavlc_init_luts(void) {
+    int i;
+    for (i = 0; i < 3; i++) {
+        build_lut_u8(g_ct_lut[i], 8, g_ct_len[i], g_ct_bits[i], 68);
+    }
+    build_lut_u8(g_ct_cdc_lut, 6, g_ct_cdc_len, g_ct_cdc_bits, 20);
+    for (i = 0; i < 15; i++) {
+        build_lut_vlc(g_tz_lut[i], 6, g_tz_4x4[i], 16 - i);
+    }
+    for (i = 0; i < 7; i++) {
+        build_lut_vlc(g_rb_lut[i], 4, g_rb_tab[i], (int)g_rb_cnt[i]);
+    }
+    g_cavlc_lut_ready = 1u;
+}
+
 int h264_cavlc_decode_block(h264_bs_t *bs, int16_t *out16, int nC,
                             int max_coeffs, int qp, int is_dc, int start_idx) {
     int tc = 0, t1 = 0;
     int32_t level[16];
     int run[16];
     int i, suffix_len, zeros_left;
+
+    if (!g_cavlc_lut_ready) cavlc_init_luts();
 
     if (decode_coeff_token(bs, nC, &tc, &t1) != 0) return -1;
     if (tc == 0) return 0;
@@ -289,24 +366,37 @@ int h264_cavlc_decode_block(h264_bs_t *bs, int16_t *out16, int nC,
         }
     }
 
-    /* 3. Total zeros */
+    /* 3. Total zeros (O(1) 6-bit LUT fast path) */
     if (tc < max_coeffs) {
         if (max_coeffs == 4) {
             zeros_left = vlc_decode(bs, g_tz_cdc[tc - 1], 5 - tc);
         } else {
-            zeros_left = vlc_decode(bs, g_tz_4x4[tc - 1], 17 - tc);
+            const uint16_t fast = g_tz_lut[tc - 1][bs_show(bs, 6)];
+            if (fast != 0u) {
+                bs_skip(bs, fast >> 8);
+                zeros_left = (int)(fast & 0xffu);
+            } else {
+                zeros_left = vlc_decode(bs, g_tz_4x4[tc - 1], 17 - tc);
+            }
         }
         if (zeros_left < 0) return -1;
     } else {
         zeros_left = 0;
     }
 
-    /* 4. Run before */
+    /* 4. Run before (O(1) 4-bit LUT fast path) */
     for (i = 0; i < tc - 1; i++) {
         if (zeros_left > 0) {
-            int tbl = (zeros_left > 7) ? 6 : (zeros_left - 1);
-            int r = vlc_decode(bs, g_rb_tab[tbl], (int)g_rb_cnt[tbl]);
-            if (r < 0) return -1;
+            const int tbl = (zeros_left > 7) ? 6 : (zeros_left - 1);
+            const uint16_t fast = g_rb_lut[tbl][bs_show(bs, 4)];
+            int r;
+            if (fast != 0u) {
+                bs_skip(bs, fast >> 8);
+                r = (int)(fast & 0xffu);
+            } else {
+                r = vlc_decode(bs, g_rb_tab[tbl], (int)g_rb_cnt[tbl]);
+                if (r < 0) return -1;
+            }
             run[i] = r;
             zeros_left -= r;
             if (zeros_left < 0) zeros_left = 0;
@@ -316,11 +406,11 @@ int h264_cavlc_decode_block(h264_bs_t *bs, int16_t *out16, int nC,
     }
     run[tc - 1] = zeros_left;
 
-    /* 5. Reverse-scan into zigzag positions & dequantize (unless DC Hadamard) */
+    /* 5. Reverse-scan into zigzag positions & dequantize (zero-divide QP LUT) */
     {
         int coeff_num = -1;
-        const int qp_div = qp / 6;
-        const int qp_mod = qp % 6;
+        const int qp_div = (int)g_h264_qp_div6[qp];
+        const int qp_mod = (int)g_h264_qp_mod6[qp];
         const uint8_t *dq = g_dequant4x4[qp_mod];
         for (i = tc - 1; i >= 0; i--) {
             coeff_num += run[i] + 1;
