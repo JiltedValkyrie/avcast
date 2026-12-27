@@ -278,6 +278,33 @@ static void ring_sync_geom(sh4der_mpeg2_ring_t *r, uint32_t coded_w, uint32_t co
     }
 }
 
+bool sh4der_mpeg2_ring_can_accept_dims(const sh4der_mpeg2_ring_t *r,
+                                       uint32_t width, uint32_t height) {
+    uint32_t cw, ch;
+    size_t yuv_b, worst_need;
+
+    if (!r || !r->enabled || r->eof || width == 0u || height == 0u) {
+        return false;
+    }
+    if (r->q_count >= (SH4DER_MPEG2_RING_MAX_SLOTS - 2u)) {
+        return false;
+    }
+    if (r->max_frames > 0u && r->q_count >= r->max_frames) {
+        return false;
+    }
+    if (r->alloc_count > (SH4DER_MPEG2_RING_MAX_ALLOCS - 4u)) {
+        return false;
+    }
+
+    cw = (width + 15u) & ~15u;
+    ch = (height + 15u) & ~15u;
+    yuv_b = ring_align32((size_t)cw * ch) +
+            2u * ring_align32((size_t)(cw >> 1) * (ch >> 1));
+    worst_need = yuv_b + 32u;
+
+    return ring_free_contiguous(r) >= worst_need;
+}
+
 bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
                                   const sh4der_mpeg2_dec_t *dec) {
     uint32_t cw, ch;
@@ -385,6 +412,77 @@ int sh4der_mpeg2_ring_decode_one(sh4der_mpeg2_ring_t *r,
     slot->frame.y = dst;
     slot->frame.cb = dst + r->y_bytes;
     slot->frame.cr = dst + r->y_bytes + r->c_bytes;
+    slot->in_use = 1u;
+
+    r->queue[r->q_tail] = (uint16_t)slot_idx;
+    r->q_tail = (r->q_tail + 1u) & (SH4DER_MPEG2_RING_MAX_SLOTS - 1u);
+    r->q_count++;
+    return 1;
+}
+
+int sh4der_mpeg2_ring_push_yuv_strided(sh4der_mpeg2_ring_t *r,
+                                       const uint8_t *y_p, uint32_t y_stride,
+                                       const uint8_t *cb_p, const uint8_t *cr_p,
+                                       uint32_t c_stride,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t frame_index, uint32_t decode_us,
+                                       uint64_t stream_byte_off) {
+    sh4der_mpeg2_ring_slot_t *slot;
+    int32_t slot_idx, pa;
+    uint32_t cw, ch, half_w, half_h, row;
+    uint8_t *dst_y, *dst_cb, *dst_cr;
+
+    if (!r || !r->enabled || !y_p || !cb_p || !cr_p || width == 0u || height == 0u) {
+        return 0;
+    }
+    if (!sh4der_mpeg2_ring_can_accept_dims(r, width, height)) {
+        return 0;
+    }
+
+    cw = (width + 15u) & ~15u;
+    ch = (height + 15u) & ~15u;
+    half_w = cw >> 1;
+    half_h = ch >> 1;
+    if (y_stride < cw || c_stride < half_w) {
+        return 0;
+    }
+
+    ring_sync_geom(r, cw, ch);
+    slot_idx = ring_find_free_slot(r);
+    if (slot_idx < 0) {
+        return 0;
+    }
+
+    pa = ring_arena_alloc(r, r->yuv_bytes, 0u);
+    if (pa < 0) {
+        return 0;
+    }
+
+    dst_y  = r->arena + r->allocs[pa].off;
+    dst_cb = dst_y + r->y_bytes;
+    dst_cr = dst_cb + r->c_bytes;
+    for (row = 0u; row < ch; row++) {
+        shz_memcpy(dst_y + (size_t)row * cw, y_p + (size_t)row * y_stride, cw);
+    }
+    for (row = 0u; row < half_h; row++) {
+        shz_memcpy(dst_cb + (size_t)row * half_w, cb_p + (size_t)row * c_stride, half_w);
+        shz_memcpy(dst_cr + (size_t)row * half_w, cr_p + (size_t)row * c_stride, half_w);
+    }
+
+    slot = &r->slots[slot_idx];
+    KSMA_ZERO_OBJECT(slot);
+    slot->payload_alloc = pa;
+    slot->frame.width = width;
+    slot->frame.height = height;
+    slot->frame.mb_w = cw >> 4;
+    slot->frame.mb_h = ch >> 4;
+    slot->frame.pic_type = SH4DER_MPEG2_PIC_I;
+    slot->frame.frame_index = frame_index;
+    slot->frame.decode_us = decode_us;
+    slot->frame.stream_byte_off = stream_byte_off;
+    slot->frame.y = dst_y;
+    slot->frame.cb = dst_cb;
+    slot->frame.cr = dst_cr;
     slot->in_use = 1u;
 
     r->queue[r->q_tail] = (uint16_t)slot_idx;

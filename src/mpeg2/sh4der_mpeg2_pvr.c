@@ -234,17 +234,17 @@ int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t vide
 
     hacc_alu_init(&p->alu);
 
-    /* Subtle ACC2 filmic lift pass header */
+    /* Black-preserving contrast pop pass: out = dst + src_col * dst = (1 + k) * dst */
     {
         pvr_poly_cxt_t cxt;
         pvr_poly_cxt_col(&cxt, PVR_LIST_TR_POLY);
         cxt.gen.culling = PVR_CULLING_NONE;
         cxt.depth.comparison = PVR_DEPTHCMP_ALWAYS;
         cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
-        cxt.blend.src = PVR_BLEND_ONE;
-        cxt.blend.dst = PVR_BLEND_ZERO;
+        cxt.blend.src = PVR_BLEND_DESTCOLOR;
+        cxt.blend.dst = PVR_BLEND_ONE;
         cxt.blend.src_enable = false;
-        cxt.blend.dst_enable = true;
+        cxt.blend.dst_enable = false;
         pvr_poly_compile(&p->hdr_post_acc2_load, &cxt);
     }
 
@@ -552,12 +552,9 @@ void sh4der_mpeg2_pvr_draw_tr(sh4der_mpeg2_pvr_t *p,
                               sh4der_mpeg2_mode_t mode,
                               float x0, float y0, float x1, float y1) {
     if (mode == SH4DER_MPEG2_MODE_YUV_ACC2) {
-        float z = 3.0f;
-        hacc_sq_rect(&p->hdr_post_acc2_load, x0, y0, x1, y1, z,
-                     0.0f, 0.0f, 1.0f, 1.0f, 0xff0c0c10u, 0xff08080cu);
-        z += HACC_ALU_LAYER_Z_STEP;
-        hacc_sq_rect(&p->alu.hdr_col_add_r1_to_r0, x0, y0, x1, y1, z,
-                     0.0f, 0.0f, 1.0f, 1.0f, HACC_COL_WHITE, HACC_COL_WHITE);
+        /* Black-preserving +9.4% contrast pop (0 * k = 0, zero black-level wash). */
+        hacc_sq_rect(&p->hdr_post_acc2_load, x0, y0, x1, y1, 3.0f,
+                     0.0f, 0.0f, 1.0f, 1.0f, 0xff181818u, 0xff181818u);
     }
 }
 

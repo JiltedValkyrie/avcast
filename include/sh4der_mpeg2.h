@@ -405,6 +405,20 @@ void sh4der_mpeg2_ring_reset(sh4der_mpeg2_ring_t *r);
 bool sh4der_mpeg2_ring_can_accept(const sh4der_mpeg2_ring_t *r,
                                   const sh4der_mpeg2_dec_t *dec);
 
+/** \brief True if the ring has room for one YUV420 frame of dimensions width x height. */
+bool sh4der_mpeg2_ring_can_accept_dims(const sh4der_mpeg2_ring_t *r,
+                                       uint32_t width, uint32_t height);
+
+/** \brief Push one externally decoded strided YUV420 frame (e.g. H.264) into the ring.
+    Returns 1 queued, 0 full/invalid. */
+int sh4der_mpeg2_ring_push_yuv_strided(sh4der_mpeg2_ring_t *r,
+                                       const uint8_t *y_p, uint32_t y_stride,
+                                       const uint8_t *cb_p, const uint8_t *cr_p,
+                                       uint32_t c_stride,
+                                       uint32_t width, uint32_t height,
+                                       uint32_t frame_index, uint32_t decode_us,
+                                       uint64_t stream_byte_off);
+
 /** \brief Decode one frame ahead into the ring. Returns 1 queued, 0 full/EOF, <0 error. */
 int sh4der_mpeg2_ring_decode_one(sh4der_mpeg2_ring_t *r,
                                  sh4der_mpeg2_dec_t *dec);
