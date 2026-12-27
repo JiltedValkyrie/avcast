@@ -148,7 +148,9 @@ typedef struct dcv_codec_frame {
     uint32_t       vq_bytes;
     uint16_t       vq_tex_dim;
     uint8_t        is_vq;
-    uint8_t        pad_vq;
+    uint8_t        vq_tiles_x;
+    uint8_t        vq_tiles_y;
+    uint8_t        pad_vq[3];
     float          pts_sec;
     uint64_t       pts_us;
     uint8_t        has_pts;

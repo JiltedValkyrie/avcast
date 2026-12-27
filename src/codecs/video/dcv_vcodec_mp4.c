@@ -111,23 +111,12 @@ static int mp4_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
     if (!p || !p->h264) return -1;
 
     for (;;) {
-        int rc = dcv_mp4_read_next(&p->mp4, &pkt);
+        int rc = dcv_mp4_read_video(&p->mp4, &pkt);
         if (rc <= 0) {
             if (rc == 0) v->eof = 1u;
             return rc;
         }
-        if (pkt.stream_kind == DCV_MP4_STREAM_AUDIO) {
-            if (p->has_audio && pkt.size > 0u) {
-                const uint64_t at0 = mp4_now_us64();
-                dcv_acodec_feed(&p->acodec, pkt.data, pkt.size);
-                dcv_prof_add_adec(mp4_now_us64() - at0);
-                if (p->acodec.sample_rate > 0u) {
-                    v->audio_rate = p->acodec.sample_rate;
-                }
-            }
-            continue;
-        }
-        if (pkt.stream_kind == DCV_MP4_STREAM_VIDEO && pkt.size > 0u) {
+        if (pkt.size > 0u) {
             dcv_h264_frame_t fr;
             const uint64_t vt0 = mp4_now_us64();
             int drc = dcv_h264_decode_au(p->h264, pkt.data, pkt.size, &fr);
@@ -157,8 +146,29 @@ static int mp4_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
 
 static size_t mp4_read_audio_pcm(dcv_vcodec_t *v, uint8_t *dst, size_t max_bytes) {
     mp4_priv_t *p = (mp4_priv_t *)v->priv;
-    if (!p || !p->has_audio) return 0u;
-    return dcv_acodec_read_pcm(&p->acodec, dst, max_bytes);
+    uint8_t aac_buf[4096];
+    size_t got;
+    int guard = 0;
+    if (!p || !p->has_audio || max_bytes == 0u) return 0u;
+
+    /* Drain decoded PCM first, then pull AAC samples strictly on demand so
+       video look-ahead never overflows the AAC PCM ring and seeks never starve. */
+    got = dcv_acodec_read_pcm(&p->acodec, dst, max_bytes);
+    while (got < max_bytes && guard++ < 32) {
+        dcv_mp4_packet_t apkt;
+        int rc = dcv_mp4_read_audio(&p->mp4, aac_buf, sizeof(aac_buf), &apkt);
+        if (rc <= 0) break;
+        if (apkt.size > 0u) {
+            const uint64_t at0 = mp4_now_us64();
+            dcv_acodec_feed(&p->acodec, apkt.data, apkt.size);
+            dcv_prof_add_adec(mp4_now_us64() - at0);
+            if (p->acodec.sample_rate > 0u) {
+                v->audio_rate = p->acodec.sample_rate;
+            }
+        }
+        got += dcv_acodec_read_pcm(&p->acodec, dst + got, max_bytes - got);
+    }
+    return got;
 }
 
 static int mp4_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {

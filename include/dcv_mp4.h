@@ -98,6 +98,8 @@ void dcv_mp4_close(dcv_mp4_t *m);
 
 /* Returns 1 on packet read, 0 on EOF, <0 on error. */
 int  dcv_mp4_read_next(dcv_mp4_t *m, dcv_mp4_packet_t *out);
+int  dcv_mp4_read_video(dcv_mp4_t *m, dcv_mp4_packet_t *out);
+int  dcv_mp4_read_audio(dcv_mp4_t *m, uint8_t *dst, size_t dst_cap, dcv_mp4_packet_t *out);
 
 /* Seek video to nearest keyframe <= target_sec, and align audio to same time. */
 int  dcv_mp4_seek_sec(dcv_mp4_t *m, float target_sec);

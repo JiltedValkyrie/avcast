@@ -559,6 +559,68 @@ int dcv_mp4_read_next(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
     return 1;
 }
 
+int dcv_mp4_read_video(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
+    dcv_mp4_track_t *sel;
+    uint32_t sz;
+    if (!m || !out || !m->fp) return -1;
+    sel = &m->video;
+    if (!sel->valid || sel->cur_sample >= sel->sample_count) return 0;
+
+    sz = track_sample_size(sel, sel->cur_sample);
+    if (sz > 0x04000000u) return -1;
+    if ((size_t)sz + 16u > m->pkt_cap) {
+        size_t ncap = (size_t)sz + 16384u;
+        uint8_t *nbuf = (uint8_t *)realloc(m->pkt_buf, ncap);
+        if (!nbuf) return -1;
+        m->pkt_buf = nbuf;
+        m->pkt_cap = ncap;
+    }
+
+    dcv_codec_heartbeat();
+    if (sz > 0u && file_read_at(m->fp, sel->cur_byte_off, m->pkt_buf, sz) != 0) {
+        return -1;
+    }
+    ksma_zero_bytes(m->pkt_buf + sz, 16u);
+
+    out->stream_kind = sel->kind;
+    out->sample_idx  = sel->cur_sample;
+    out->size        = sz;
+    out->pts_us      = track_cur_pts_us(sel);
+    out->file_off    = sel->cur_byte_off;
+    out->data        = m->pkt_buf;
+
+    track_advance(sel);
+    return 1;
+}
+
+int dcv_mp4_read_audio(dcv_mp4_t *m, uint8_t *dst, size_t dst_cap, dcv_mp4_packet_t *out) {
+    dcv_mp4_track_t *sel;
+    uint32_t sz;
+    if (!m || !dst || !out || !m->fp) return -1;
+    sel = &m->audio;
+    if (!sel->valid || sel->cur_sample >= sel->sample_count) return 0;
+
+    sz = track_sample_size(sel, sel->cur_sample);
+    if (sz > dst_cap) {
+        /* Skip oversized/corrupt audio packet cleanly. */
+        track_advance(sel);
+        return -1;
+    }
+    if (sz > 0u && file_read_at(m->fp, sel->cur_byte_off, dst, sz) != 0) {
+        return -1;
+    }
+
+    out->stream_kind = sel->kind;
+    out->sample_idx  = sel->cur_sample;
+    out->size        = sz;
+    out->pts_us      = track_cur_pts_us(sel);
+    out->file_off    = sel->cur_byte_off;
+    out->data        = dst;
+
+    track_advance(sel);
+    return 1;
+}
+
 int dcv_mp4_seek_sec(dcv_mp4_t *m, float target_sec) {
     uint64_t target_us;
     uint32_t target_v = 0u;

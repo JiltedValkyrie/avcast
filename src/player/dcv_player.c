@@ -522,13 +522,17 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
 
         if (g_pvr.initialized &&
             (g_pvr.video_w != mf.width || g_pvr.video_h != mf.height ||
-             g_pvr.is_vq != mf.is_vq || (mf.is_vq && g_pvr.tex_w != mf.vq_tex_dim))) {
+             g_pvr.is_vq != mf.is_vq ||
+             (mf.is_vq && (g_pvr.tex_w != mf.vq_tex_dim ||
+                           g_pvr.vq_tiles_x != mf.vq_tiles_x ||
+                           g_pvr.vq_tiles_y != mf.vq_tiles_y)))) {
             pvr_sync_if_busy();
             sh4der_mpeg2_pvr_free(&g_pvr);
         }
         if (!g_pvr.initialized) {
             int prc = mf.is_vq
-                ? sh4der_mpeg2_pvr_init_vq(&g_pvr, mf.width, mf.height, mf.vq_tex_dim)
+                ? sh4der_mpeg2_pvr_init_vq(&g_pvr, mf.width, mf.height, mf.vq_tex_dim,
+                                           mf.vq_tiles_x, mf.vq_tiles_y)
                 : sh4der_mpeg2_pvr_init(&g_pvr, mf.width, mf.height);
             if (prc != 0) {
                 printf("dcv: open_entry pvr_init failed %lux%lu\n",
@@ -729,6 +733,34 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
         g_vid_frame_base = g_frame.frame_index;
         *has_frame = 1;
         g_force_render = 2;
+
+        /* Pre-roll ~220 ms of post-seek video into VRAM ring while AICA is stopped
+           so video and audio launch together without post-seek starvation or drift. */
+        {
+            const uint64_t pt0 = timer_us_gettime64();
+            int pr_cnt = 0;
+            while (!g_vcodec.eof && sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                   pr_cnt++ < 8 && (timer_us_gettime64() - pt0) < 220000ull) {
+                dcv_codec_frame_t nf;
+                if (dcv_vcodec_decode_video(&g_vcodec, &nf) <= 0) break;
+                if (nf.is_vq) {
+                    sh4der_mpeg2_pvr_ring_push_vq(&g_pvr, nf.vq_data, nf.vq_bytes,
+                                                  nf.frame_index, nf.decode_us,
+                                                  nf.stream_byte_off);
+                } else if (nf.is_native_m2 && m2) {
+                    sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &nf.native_frame);
+                } else {
+                    sh4der_mpeg2_pvr_ring_push_yuv_strided(&g_pvr, nf.y, nf.y_stride,
+                                                           nf.cb, nf.cr, nf.c_stride,
+                                                           nf.frame_index, nf.decode_us,
+                                                           nf.stream_byte_off);
+                }
+                sh4der_fault_beat(&g_fault_crumbs);
+            }
+        }
+        g_vid_time_base_us = timer_us_gettime64();
+        g_last_tick_us = g_vid_time_base_us;
+        g_pause_start_us = g_vid_time_base_us;
     }
     if (paused) {
         audio_pause();
