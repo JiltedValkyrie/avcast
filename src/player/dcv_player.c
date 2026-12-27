@@ -595,6 +595,27 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
                 }
             }
             sh4der_fault_beat(&g_fault_crumbs);
+        } else {
+            /* Pre-roll VRAM YUV422 ring for native SH-4 H.264 (.MP4) and MPEG-1 (.MPG). */
+            const uint64_t pt0 = timer_us_gettime64();
+            sh4der_fault_beat(&g_fault_crumbs);
+            while (!g_vcodec.eof && sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                   (timer_us_gettime64() - pt0) < 350000ull) {
+                dcv_codec_frame_t nf;
+                if (dcv_vcodec_decode_video(&g_vcodec, &nf) <= 0) {
+                    break;
+                }
+                if (nf.is_native_m2 && m2) {
+                    sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &nf.native_frame);
+                } else {
+                    sh4der_mpeg2_pvr_ring_push_yuv_strided(&g_pvr, nf.y, nf.y_stride,
+                                                           nf.cb, nf.cr, nf.c_stride,
+                                                           nf.frame_index, nf.decode_us,
+                                                           nf.stream_byte_off);
+                }
+                sh4der_fault_beat(&g_fault_crumbs);
+            }
+            g_vid_has_pts = 0u;
         }
     }
 
@@ -662,7 +683,7 @@ static void seek_delta_pct(float delta_ratio, int *has_frame, int paused) {
                                                 mf.frame_index, mf.decode_us,
                                                 mf.stream_byte_off, &g_frame);
         }
-        g_vid_has_pts = mf.has_pts;
+        g_vid_has_pts = 0u;
         g_vid_pts_base_us = mf.has_pts ? mf.pts_us : 0ull;
         g_vid_pts_cur_us = g_vid_pts_base_us;
         g_vid_frame_base = g_frame.frame_index;
@@ -1184,6 +1205,7 @@ int main(void) {
 
                 /* 1. Zero-copy pop straight from VRAM streaming ring. */
                 if (sh4der_mpeg2_pvr_ring_pop(&g_pvr, &g_frame) > 0) {
+                    g_vid_has_pts = 0u;
                     got = 1;
                 } else if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2 && g_ring.enabled && sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
                     /* 2. Pop from Main-RAM overflow ring, upload via SQ, and release immediately. */
@@ -1367,48 +1389,66 @@ int main(void) {
                              has_frame ? paused : 1);
         }
 
-        /* Overlapped VRAM-first look-ahead for .M2V streams (strict FIFO order). */
+        /* Overlapped VRAM-first look-ahead for all codecs (.M2V / .MPG / .MP4). */
         {
             sh4der_mpeg2_dec_t *m2 = dcv_vcodec_get_m2_dec(&g_vcodec);
-            if (has_frame && g_vcodec.id == DCV_VCODEC_MPEG2 && m2) {
+            if (has_frame) {
                 const uint64_t now2 = timer_us_gettime64();
                 const uint64_t spare_us = (next_frame_us > now2) ? (next_frame_us - now2) : 0ull;
                 const uint64_t ahead_us = g_ring.decode_budget_us
                                               ? (uint64_t)g_ring.decode_budget_us
                                               : (uint64_t)DCV_RING_AHEAD_US;
 
-                /* 1. Promote oldest RAM-ring frame into free VRAM slot so VRAM ring never starves. */
-                if (sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
-                    sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
-                    sh4der_mpeg2_frame_t rf;
-                    int32_t rslot = -1;
-                    if (sh4der_mpeg2_ring_pop(&g_ring, &rf, &rslot) > 0) {
-                        sh4der_fault_stage(&g_fault_crumbs, "upload");
-                        sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &rf);
-                        sh4der_mpeg2_ring_release(&g_ring, rslot);
-                    }
-                }
-
-                /* 2. Decode one frame ahead only when paused or spare time remains (never stall). */
-                if (!m2->eof && !g_ring.eof &&
-                    (paused || spare_us >= ahead_us)) {
-                    sh4der_fault_stage(&g_fault_crumbs, "lookahead");
-                    if (sh4der_mpeg2_ring_queued(&g_ring) == 0u &&
-                        sh4der_mpeg2_pvr_ring_has_space(&g_pvr)) {
-                        const uint64_t io0 = m2->prof_io_us;
-                        sh4der_mpeg2_frame_t tmp;
-                        if (sh4der_mpeg2_decode_next(m2, &tmp) > 0) {
-                            account_m2_prof(m2, io0, tmp.decode_us);
-                            sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &tmp);
-                        } else {
-                            account_m2_prof(m2, io0, 0u);
+                if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2) {
+                    /* 1. Promote oldest RAM-ring frame into free VRAM slot so VRAM ring never starves. */
+                    if (sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                        sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
+                        sh4der_mpeg2_frame_t rf;
+                        int32_t rslot = -1;
+                        if (sh4der_mpeg2_ring_pop(&g_ring, &rf, &rslot) > 0) {
+                            sh4der_fault_stage(&g_fault_crumbs, "upload");
+                            sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &rf);
+                            sh4der_mpeg2_ring_release(&g_ring, rslot);
                         }
-                    } else if (g_ring.enabled && sh4der_mpeg2_ring_can_accept(&g_ring, m2)) {
-                        const uint64_t io0 = m2->prof_io_us;
-                        const uint64_t dt0 = timer_us_gettime64();
-                        const int rc = sh4der_mpeg2_ring_decode_one(&g_ring, m2);
-                        const uint32_t dec_us = (rc > 0) ? (uint32_t)(timer_us_gettime64() - dt0) : 0u;
-                        account_m2_prof(m2, io0, dec_us);
+                    }
+
+                    /* 2. Decode one frame ahead only when paused or spare time remains (never stall). */
+                    if (!m2->eof && !g_ring.eof &&
+                        (paused || spare_us >= ahead_us)) {
+                        sh4der_fault_stage(&g_fault_crumbs, "lookahead");
+                        if (sh4der_mpeg2_ring_queued(&g_ring) == 0u &&
+                            sh4der_mpeg2_pvr_ring_has_space(&g_pvr)) {
+                            const uint64_t io0 = m2->prof_io_us;
+                            sh4der_mpeg2_frame_t tmp;
+                            if (sh4der_mpeg2_decode_next(m2, &tmp) > 0) {
+                                account_m2_prof(m2, io0, tmp.decode_us);
+                                sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &tmp);
+                            } else {
+                                account_m2_prof(m2, io0, 0u);
+                            }
+                        } else if (g_ring.enabled && sh4der_mpeg2_ring_can_accept(&g_ring, m2)) {
+                            const uint64_t io0 = m2->prof_io_us;
+                            const uint64_t dt0 = timer_us_gettime64();
+                            const int rc = sh4der_mpeg2_ring_decode_one(&g_ring, m2);
+                            const uint32_t dec_us = (rc > 0) ? (uint32_t)(timer_us_gettime64() - dt0) : 0u;
+                            account_m2_prof(m2, io0, dec_us);
+                        }
+                        if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
+                    }
+                } else if (!g_vcodec.eof && sh4der_mpeg2_pvr_ring_has_space(&g_pvr) &&
+                           (paused || spare_us >= ahead_us)) {
+                    /* Native SH-4 H.264 (.MP4) and MPEG-1 (.MPG) VRAM look-ahead. */
+                    dcv_codec_frame_t nf;
+                    sh4der_fault_stage(&g_fault_crumbs, "lookahead");
+                    if (dcv_vcodec_decode_video(&g_vcodec, &nf) > 0) {
+                        if (nf.is_native_m2 && m2) {
+                            sh4der_mpeg2_pvr_ring_push_yuv(&g_pvr, &nf.native_frame);
+                        } else {
+                            sh4der_mpeg2_pvr_ring_push_yuv_strided(&g_pvr, nf.y, nf.y_stride,
+                                                                   nf.cb, nf.cr, nf.c_stride,
+                                                                   nf.frame_index, nf.decode_us,
+                                                                   nf.stream_byte_off);
+                        }
                     }
                     if (g_audio_active && !paused) snd_stream_poll(g_snd_hnd);
                 }

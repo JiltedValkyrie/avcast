@@ -53,7 +53,7 @@ extern const dcv_vcodec_ops_t dcv_vcodec_mpeg2_ops;
 #if DCV_ENABLE_VCODEC_MPEG1
 extern const dcv_vcodec_ops_t dcv_vcodec_mpeg1_ops;
 #endif
-#if DCV_ENABLE_VCODEC_MP4 && defined(DCV_HAVE_FFMPEG)
+#if DCV_ENABLE_VCODEC_MP4
 extern const dcv_vcodec_ops_t dcv_vcodec_mp4_ops;
 #endif
 

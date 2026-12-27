@@ -32,10 +32,10 @@ def parse_codec_set(raw: str, allowed: tuple) -> set:
 
 
 def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
-    en_mp4 = ("mp4" in vcodecs) and has_ffmpeg
+    en_mp4 = ("mp4" in vcodecs)
     en_mp2 = ("mp2" in acodecs) and has_ffmpeg
     en_aac = ("aac" in acodecs) and has_ffmpeg
-    need_ff = en_mp4 or en_mp2 or en_aac
+    need_ff = en_mp2 or en_aac
     defines = [
         f"-DDCV_ENABLE_VCODEC_MPEG2={1 if 'mpeg2' in vcodecs else 0}",
         f"-DDCV_ENABLE_VCODEC_MPEG1={1 if 'mpeg1' in vcodecs else 0}",
@@ -45,13 +45,21 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
         f"-DDCV_ENABLE_ACODEC_AAC={1 if en_aac else 0}",
     ]
     srcs = ["src/codecs/dcv_codec.c"]
+    dc_asm_srcs = []
     if "mpeg2" in vcodecs:
         srcs.append("src/codecs/video/dcv_vcodec_mpeg2.c")
     if "mpeg1" in vcodecs:
         srcs.append("src/media/dcv_mpegps.c")
         srcs.append("src/codecs/video/dcv_vcodec_mpeg1.c")
     if en_mp4:
-        srcs.append("src/codecs/video/dcv_vcodec_mp4.c")
+        srcs.extend([
+            "src/media/dcv_mp4.c",
+            "src/h264/dcv_h264_cavlc.c",
+            "src/h264/dcv_h264_dsp.c",
+            "src/h264/dcv_h264_dec.c",
+            "src/codecs/video/dcv_vcodec_mp4.c",
+        ])
+        dc_asm_srcs.append("src/h264/sh4_h264_asm.S")
     if "wav" in acodecs:
         srcs.append("src/codecs/audio/dcv_acodec_wav.c")
     if en_mp2:
@@ -61,6 +69,7 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
     return {
         "defines": " ".join(defines),
         "srcs": " ".join(srcs),
+        "dc_asm_srcs": " ".join(dc_asm_srcs),
         "need_ffmpeg": need_ff,
     }
 
@@ -216,14 +225,15 @@ def ensure_synth_fixtures(tmp_dir: Path, vcodecs: set) -> dict:
             out["mpg"] = mpg
 
     if "mp4" in vcodecs:
-        mp4 = tmp_dir / "synth_test.mp4"
+        mp4 = tmp_dir / "synth_test_bl.mp4"
         if not mp4.is_file():
             subprocess.run([
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=1.0",
-                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.0",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
-                "-c:a", "aac", "-ac", "2", "-b:a", "96k",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050:duration=1.0",
+                "-c:v", "libx264", "-profile:v", "baseline", "-tune", "fastdecode",
+                "-bf", "0", "-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                "-c:a", "aac", "-ac", "2", "-ar", "22050", "-b:a", "64k",
                 str(mp4),
             ], check=False)
         if mp4.is_file():
@@ -248,7 +258,7 @@ def step_host_test(cfg: dict, vcodecs: set, acodecs: set) -> None:
     if spec["need_ffmpeg"]:
         ff_m = to_msys(Path(ff_host_cfg))
         ff_inc = f'-DDCV_HAVE_FFMPEG=1 -I "{ff_m}/include" '
-        ff_lib = f'-L"{ff_m}/lib" -lavformat -lavcodec -lavutil -lbcrypt '
+        ff_lib = f'-L"{ff_m}/lib" -lavcodec -lavutil -lbcrypt '
     out_exe = BUILD_DIR / "dcv_host_test.exe"
 
     synth = ensure_synth_fixtures(BUILD_TMP, vcodecs)
@@ -308,7 +318,7 @@ def step_dc_elf(cfg: dict, vcodecs: set, acodecs: set) -> None:
     if spec["need_ffmpeg"]:
         ff_m = to_msys(Path(ff_dc_cfg))
         ff_inc_args = f'-DDCV_HAVE_FFMPEG=1 -I "{ff_m}/include" '
-        ff_lib = f'-L"{ff_m}/lib" -lavformat -lavcodec -lavutil '
+        ff_lib = f'-L"{ff_m}/lib" -lavcodec -lavutil '
     elf = BUILD_DIR / "avcast_player.elf"
     print(f"== Step C: Building Dreamcast ELF (vcodecs={sorted(vcodecs)} acodecs={sorted(acodecs)} ffmpeg={spec['need_ffmpeg']}) ==", flush=True)
 
@@ -331,7 +341,7 @@ def step_dc_elf(cfg: dict, vcodecs: set, acodecs: set) -> None:
         'objects=()',
         'for src in src/player/dcv_player.c src/player/dcv_hud.c src/player/dcv_vmu.c src/player/dcv_vmu_lcd.c '
         'src/mpeg2/sh4der_mpeg2_dec.c src/mpeg2/sh4der_mpeg2_ring.c '
-        f'src/mpeg2/sh4der_mpeg2_pvr.c {spec["srcs"]} '
+        f'src/mpeg2/sh4der_mpeg2_pvr.c {spec["srcs"]} {spec["dc_asm_srcs"]} '
         'src/audio/dcv_audio.c '
         f'"{pvr}/src/sh4der_pvrx.c" "{shz}/source/sh4/shz_mem_sh4.s" '
         f'"{shz}/source/sh4/shz_xmtrx_sh4.s"; do',
