@@ -1416,8 +1416,7 @@ int sh4der_mpeg2_decode_next(sh4der_mpeg2_dec_t *dec,
 
         parse_picture_header(dec);
         if (dec->cur_pic_type == SH4DER_MPEG2_PIC_B &&
-            dec->b_quality >= SH4DER_MPEG2_Q_SKIP_B &&
-            (dec->display_index & 1u) != 0u) {
+            dec->b_quality >= SH4DER_MPEG2_Q_SKIP_B) {
             dec->display_index++;
             continue;
         }

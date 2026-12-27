@@ -63,11 +63,11 @@ CODEC_BUDGETS = {
         "a_hz": 44100,
     },
     "mp4": {
-        "wide_w": 384, "wide_h": 224,
+        "wide_w": 416, "wide_h": 240,
         "std_w":  320, "std_h":  240,
         "max_fps": 24,
         "max_v_kbps": 400,
-        "maxrate_kbps": 520,
+        "maxrate_kbps": 560,
         "bufsize_kbps": 800,
         "a_kbps": 96,
         "a_hz": 44100,

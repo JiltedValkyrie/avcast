@@ -68,8 +68,8 @@ KOS_INIT_FLAGS((INIT_DEFAULT & ~INIT_CDROM) | INIT_NO_DCLOAD | INIT_QUIET);
 /* Optional look-ahead ring buffer tuning (see include/sh4der_mpeg2.h).
    Set DCV_RING_ENABLE to 0 to disable Main-RAM overflow buffering (VRAM ring stays active). */
 #define DCV_RING_ENABLE      1
-#define DCV_RING_RAM_RESERVE (3u * 1024u * 1024u)
-#define DCV_RING_RAM_CAP     (6u * 1024u * 1024u)
+#define DCV_RING_RAM_RESERVE (2u * 1024u * 1024u)
+#define DCV_RING_RAM_CAP     (8u * 1024u * 1024u)
 #define DCV_RING_PREROLL_PCT 35u
 #define DCV_RING_AHEAD_US    14000u
 
@@ -476,7 +476,6 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
                                int *has_frame, float *avg_dec_ms_out,
                                float mode_fps_out[SH4DER_MPEG2_MODE_COUNT]) {
     const sh4der_mpeg2_entry_t *e;
-    uint32_t resumed_sec = 0u;
 
     if (g_pl.count == 0u || idx >= g_pl.count) {
         *has_frame = 0;
@@ -507,22 +506,9 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
     }
 
     {
-        uint32_t mark_sec = 0u;
-        uint64_t mark_off = 0u;
         dcv_codec_frame_t mf;
         sh4der_mpeg2_dec_t *m2 = dcv_vcodec_get_m2_dec(&g_vcodec);
-        if (dcv_vmu_find_mark(&g_vmu, e->m2v_path, &mark_sec, &mark_off) &&
-            mark_sec > 2u && (e->duration_sec == 0u || mark_sec + 3u < e->duration_sec)) {
-            char tbuf[32];
-            dcv_vcodec_seek_sec(&g_vcodec, (float)mark_sec, (float)e->duration_sec);
-            g_play_sec = (float)mark_sec;
-            resumed_sec = mark_sec;
-            snprintf(tbuf, sizeof(tbuf), "Resumed %02lu:%02lu",
-                     (unsigned long)(mark_sec / 60u), (unsigned long)(mark_sec % 60u));
-            show_toast(tbuf);
-        } else {
-            g_play_sec = 0.0f;
-        }
+        g_play_sec = 0.0f;
         g_vmu.last_track_idx = idx;
         g_vmu.last_path_hash = dcv_vmu_hash(e->m2v_path);
 
@@ -626,15 +612,6 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
         audio_open_embedded(g_vcodec.audio_rate, g_vcodec.audio_ch, audio_mode);
     } else {
         audio_open_wav(e->wav_path, audio_mode);
-        if (resumed_sec > 0u && e->duration_sec > 0u) {
-            const float ratio = shz_clampf((float)resumed_sec * shz_invf_fsrra((float)e->duration_sec),
-                                           0.0f, 0.99f);
-            audio_seek_ratio(ratio, (float)e->duration_sec);
-            g_wav_played_base = g_wav_played_bytes;
-            g_audio_clock_max_us = 0ull;
-            g_audio_got_any = 0;
-            g_audio_last_adv_us = timer_us_gettime64();
-        }
     }
     g_vid_frame_base = g_frame.frame_index;
     g_vid_time_base_us = timer_us_gettime64();
@@ -742,7 +719,10 @@ static float get_buf_ratio(uint32_t cur_idx, int has_frame, float play_ratio) {
     if (queued > 0u && e->duration_sec > 0u) {
         const float fps = (m2 && m2->fps > 1.0f) ? m2->fps : (float)(e->fps ? e->fps : 25u);
         const float total_frames = (float)e->duration_sec * fps;
-        buf_r += (float)queued * shz_invf_fsrra(total_frames);
+        float add = (float)queued * shz_invf_fsrra(total_frames);
+        /* Keep active buffer visibly distinct (~5 px) even on long 44-min movies. */
+        if (add < 0.012f) add = 0.012f;
+        buf_r += add;
     }
     if (bs_unread > 0u && m2 && m2->file_size > 0u) {
         buf_r += (float)bs_unread * shz_invf_fsrra((float)m2->file_size);
@@ -1230,25 +1210,50 @@ int main(void) {
                     got = 1;
                 } else if ((g_vcodec.id == DCV_VCODEC_MPEG2 || g_vcodec.id == DCV_VCODEC_MPEG1) &&
                            m2 && g_ring.enabled && sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
-                    /* 2. Pop from Main-RAM overflow ring, upload via SQ, and release immediately. */
+                    /* 2. Pop from Main-RAM overflow ring (dropping stale frames if behind audio). */
                     sh4der_mpeg2_frame_t next_frame;
                     int32_t next_slot = -1;
                     if (sh4der_mpeg2_ring_pop(&g_ring, &next_frame, &next_slot) > 0) {
-                        sh4der_fault_stage(&g_fault_crumbs, "upload");
-                        sh4der_mpeg2_pvr_upload_frame(&g_pvr, &next_frame);
-                        sh4der_mpeg2_ring_release(&g_ring, next_slot);
-                        next_frame.y = NULL;
-                        next_frame.cb = NULL;
-                        next_frame.cr = NULL;
-                        g_frame = next_frame;
-                        g_vid_has_pts = 0u;
-                        got = 1;
+                        int drop_guard = 0;
+                        while (lag_ms > 180 && sh4der_mpeg2_ring_queued(&g_ring) > 0u &&
+                               drop_guard++ < 4) {
+                            const uint64_t cur_vid_us = (next_frame.frame_index >= g_vid_frame_base)
+                                ? (uint64_t)(next_frame.frame_index - g_vid_frame_base) * (uint64_t)period
+                                : 0ull;
+                            if ((int64_t)clock_us - (int64_t)cur_vid_us <= 60000ll) break;
+                            sh4der_mpeg2_ring_release(&g_ring, next_slot);
+                            if (sh4der_mpeg2_ring_pop(&g_ring, &next_frame, &next_slot) <= 0) {
+                                next_slot = -1;
+                                break;
+                            }
+                        }
+                        if (next_slot >= 0) {
+                            sh4der_fault_stage(&g_fault_crumbs, "upload");
+                            sh4der_mpeg2_pvr_upload_frame(&g_pvr, &next_frame);
+                            sh4der_mpeg2_ring_release(&g_ring, next_slot);
+                            next_frame.y = NULL;
+                            next_frame.cb = NULL;
+                            next_frame.cr = NULL;
+                            g_frame = next_frame;
+                            g_vid_has_pts = 0u;
+                            got = 1;
+                        }
                     }
                 } else if (!g_vcodec.eof) {
-                    /* 3. Direct multi-codec decode fallback (.M2V / .MPG / .MP4). */
+                    /* 3. Direct multi-codec decode fallback (.M2V / .MPG / .MP4).
+                          When lagging > 220 ms, skip VRAM upload on stale frames to catch up. */
                     dcv_codec_frame_t mf;
                     int rc = dcv_vcodec_decode_video(&g_vcodec, &mf);
+                    int skip_guard = 0;
                     if (g_audio_active) snd_stream_poll(g_snd_hnd);
+                    while (rc > 0 && lag_ms > 220 && skip_guard++ < 2 && !g_vcodec.eof) {
+                        const uint64_t cur_vid_us = (mf.frame_index >= g_vid_frame_base)
+                            ? (uint64_t)(mf.frame_index - g_vid_frame_base) * (uint64_t)period
+                            : 0ull;
+                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 120000ll) break;
+                        rc = dcv_vcodec_decode_video(&g_vcodec, &mf);
+                        if (g_audio_active) snd_stream_poll(g_snd_hnd);
+                    }
                     if (rc > 0) {
                         sh4der_fault_stage(&g_fault_crumbs, "upload");
                         if (mf.is_native_m2 && m2) {
