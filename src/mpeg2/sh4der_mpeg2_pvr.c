@@ -259,17 +259,12 @@ int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t vide
 }
 
 int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h,
-                             uint32_t tex_dim, uint32_t tiles_x, uint32_t tiles_y) {
+                             uint32_t tex_dim) {
     const int fmt_vq = PVR_TXRFMT_RGB565 | PVR_TXRFMT_VQ_ENABLE | PVR_TXRFMT_TWIDDLED;
-    uint32_t tile_count;
-    size_t tile_bytes, vq_bytes, avail;
-    uint32_t want, k, t;
+    size_t vq_bytes, avail;
+    uint32_t want, k;
 
-    if (tiles_x == 0u) tiles_x = 1u;
-    if (tiles_y == 0u) tiles_y = 1u;
-    tile_count = tiles_x * tiles_y;
     if (!p || video_w == 0u || video_h == 0u ||
-        tile_count == 0u || tile_count > SH4DER_MPEG2_PVR_MAX_VQ_TILES ||
         (tex_dim != 256u && tex_dim != 512u && tex_dim != 1024u)) {
         return -1;
     }
@@ -287,8 +282,6 @@ int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t v
 
     KSMA_ZERO_OBJECT(p);
     p->is_vq = 1u;
-    p->vq_tiles_x = (uint8_t)tiles_x;
-    p->vq_tiles_y = (uint8_t)tiles_y;
     p->video_w = video_w;
     p->video_h = video_h;
     p->mb_w = (video_w + 15u) >> 4;
@@ -298,9 +291,7 @@ int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t v
     p->inv_tex_w = 1.0f / (float)tex_dim;
     p->inv_tex_h = 1.0f / (float)tex_dim;
 
-    tile_bytes = 2048u + (size_t)(tex_dim >> 1) * (size_t)(tex_dim >> 1);
-    vq_bytes = tile_bytes * (size_t)tile_count;
-    p->vq_tile_bytes = tile_bytes;
+    vq_bytes = 2048u + (size_t)(tex_dim >> 1) * (size_t)(tex_dim >> 1);
     p->vq_bytes = vq_bytes;
 
     avail = pvr_mem_available();
@@ -315,11 +306,6 @@ int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t v
         }
         compile_yuv_op_hdr(&p->hdr_vram_op[k], fmt_vq,
                            (int)tex_dim, (int)tex_dim, p->vram_tex[k]);
-        for (t = 0u; t < tile_count; t++) {
-            pvr_ptr_t tptr = (pvr_ptr_t)((uintptr_t)p->vram_tex[k] + (size_t)t * tile_bytes);
-            compile_yuv_op_hdr(&p->hdr_vq_tile[k][t], fmt_vq,
-                               (int)tex_dim, (int)tex_dim, tptr);
-        }
         p->vram_cap++;
     }
     if (p->vram_cap < 3u) {
@@ -342,10 +328,9 @@ int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t v
     }
 
     p->initialized = 1;
-    printf("dcv: pvr VQ vram ring %lu slots (%lu KB, %lux%lu tiles of %lux%lu)\n",
+    printf("dcv: pvr VQ vram ring %lu slots (%lu KB, tex=%lux%lu)\n",
            (unsigned long)p->vram_cap,
            (unsigned long)((p->vram_cap * vq_bytes) / 1024u),
-           (unsigned long)tiles_x, (unsigned long)tiles_y,
            (unsigned long)tex_dim, (unsigned long)tex_dim);
     fflush(stdout);
     return 0;
@@ -685,51 +670,17 @@ void sh4der_mpeg2_pvr_draw_op(sh4der_mpeg2_pvr_t *p,
                               const sh4der_mpeg2_frame_t *frame,
                               float x0, float y0, float x1, float y1) {
     const uint32_t cur_scene = pvr_cur_scene_id();
-    const uint8_t slot = p->disp_vram_slot;
+    const float u0    = (frame->width  < p->tex_w) ? (0.5f * p->inv_tex_w) : 0.0f;
+    const float v0    = (frame->height < p->tex_h) ? (0.5f * p->inv_tex_h) : 0.0f;
+    const float u_max = (frame->width  < p->tex_w) ? (((float)frame->width  - 0.5f) * p->inv_tex_w) : 1.0f;
+    const float v_max = (frame->height < p->tex_h) ? (((float)frame->height - 0.5f) * p->inv_tex_h) : 1.0f;
 
-    if (p->yuv_in_flight && p->yuv_slot == slot) {
+    if (p->yuv_in_flight && p->yuv_slot == p->disp_vram_slot) {
         pvr_wait_yuv_done(p);
     }
-    p->slot_last_scene[slot] = cur_scene;
-
-    if (p->is_vq && (uint32_t)p->vq_tiles_x * (uint32_t)p->vq_tiles_y > 1u) {
-        const float sx = (x1 - x0) / (float)frame->width;
-        const float sy = (y1 - y0) / (float)frame->height;
-        uint32_t ty, tx, t = 0u;
-        for (ty = 0u; ty < (uint32_t)p->vq_tiles_y; ty++) {
-            const uint32_t py0 = ty * p->tex_h;
-            const uint32_t py1 = ((py0 + p->tex_h) < frame->height) ? (py0 + p->tex_h) : frame->height;
-            const uint32_t th  = (py1 > py0) ? (py1 - py0) : 0u;
-            const float qy0 = y0 + (float)py0 * sy;
-            const float qy1 = y0 + (float)py1 * sy;
-            const float v0  = 0.5f * p->inv_tex_h;
-            const float v1  = ((float)th - 0.5f) * p->inv_tex_h;
-            for (tx = 0u; tx < (uint32_t)p->vq_tiles_x; tx++, t++) {
-                const uint32_t px0 = tx * p->tex_w;
-                const uint32_t px1 = ((px0 + p->tex_w) < frame->width) ? (px0 + p->tex_w) : frame->width;
-                const uint32_t tw  = (px1 > px0) ? (px1 - px0) : 0u;
-                if (tw == 0u || th == 0u) continue;
-                {
-                    const float qx0 = x0 + (float)px0 * sx;
-                    const float qx1 = x0 + (float)px1 * sx;
-                    const float u0  = 0.5f * p->inv_tex_w;
-                    const float u1  = ((float)tw - 0.5f) * p->inv_tex_w;
-                    hacc_sq_rect(&p->hdr_vq_tile[slot][t], qx0, qy0, qx1, qy1, 1.0f,
-                                 u0, v0, u1, v1, HACC_COL_WHITE, HACC_COL_WHITE);
-                }
-            }
-        }
-        return;
-    }
-
-    {
-        const float u0    = (frame->width  < p->tex_w) ? (0.5f * p->inv_tex_w) : 0.0f;
-        const float v0    = (frame->height < p->tex_h) ? (0.5f * p->inv_tex_h) : 0.0f;
-        const float u_max = (frame->width  < p->tex_w) ? (((float)frame->width  - 0.5f) * p->inv_tex_w) : 1.0f;
-        const float v_max = (frame->height < p->tex_h) ? (((float)frame->height - 0.5f) * p->inv_tex_h) : 1.0f;
-        hacc_sq_rect(&p->hdr_vram_op[slot], x0, y0, x1, y1, 1.0f,
-                     u0, v0, u_max, v_max, HACC_COL_WHITE, HACC_COL_WHITE);
-    }
+    p->slot_last_scene[p->disp_vram_slot] = cur_scene;
+    hacc_sq_rect(&p->hdr_vram_op[p->disp_vram_slot], x0, y0, x1, y1, 1.0f,
+                 u0, v0, u_max, v_max, HACC_COL_WHITE, HACC_COL_WHITE);
 }
 
 void sh4der_mpeg2_pvr_draw_tr(sh4der_mpeg2_pvr_t *p,

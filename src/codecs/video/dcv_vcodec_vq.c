@@ -1,5 +1,5 @@
 /*
-   AVCast: Native Dreamcast PowerVR2 VQ Video Codec (.vqv — VQV1 & VQV2 Tiled)
+   AVCast: Native Dreamcast PowerVR2 VQ Video Codec (.vqv)
 
    dcv_vcodec_vq.c
    Copyright (c) 2026 Jilted Valkyrie
@@ -9,9 +9,9 @@
 
 /** \file    dcv_vcodec_vq.c
     \brief   Zero-IDCT PowerVR2 Vector-Quantized (.vqv) video decoder plugin.
-             Supports both VQV1 (single square VQ texture) and VQV2 (multi-tile
-             multi-codebook VQ, e.g. 3x2 256x256 tiles = 1,536 2x2 RGB565 blocks
-             per frame with 2.4x less VRAM than a single 1024x1024 texture).
+             Supports keyframes (raw Morton-twiddled indices) and temporal
+             delta frames (skip/run patches over previous frame indices) with
+             2048-byte RGB565 2x2 VQ codebooks uploaded straight to Holly VRAM.
 */
 
 #include "../dcv_codec_internal.h"
@@ -31,7 +31,6 @@
 #define VQV_CODEBOOK_BYTES 2048u
 #define VQV_PKT_HDR_BYTES  8u
 #define VQV_IO_BUF_BYTES   65536u
-#define VQV_MAX_TILES      8u
 
 typedef struct vq_priv {
     FILE     *fp;
@@ -41,20 +40,17 @@ typedef struct vq_priv {
     uint16_t  tex_dim;
     uint16_t  fps_num;
     uint16_t  fps_den;
-    uint8_t   version;     /* 1 = VQV1 single, 2 = VQV2 tiled multi-codebook */
-    uint8_t   tiles_x;
-    uint8_t   tiles_y;
-    uint8_t   tile_count;
     uint32_t  frame_count;
-    uint32_t  tile_idx_bytes;
-    uint32_t  tile_total_bytes;
+    uint32_t  idx_bytes;
     uint32_t  vq_total_bytes;
 
-    /* 32-byte aligned contiguous VQ buffer: tile_count x [2048B CB][tile_idx_bytes]. */
+    /* 32-byte aligned PowerVR2 VQ buffer: [2048B codebook][idx_bytes indices]. */
     uint8_t  *vq_buf;
+    /* Scratch buffer for reading one compressed frame payload. */
     uint8_t  *pkt_buf;
     size_t    pkt_cap;
 
+    /* Buffered stdio read cache to minimize CD-ROM/GDEMU syscalls. */
     uint8_t   io_buf[VQV_IO_BUF_BYTES] __attribute__((aligned(32)));
     size_t    io_len;
     size_t    io_pos;
@@ -106,24 +102,6 @@ static size_t vq_read_exact(vq_priv_t *p, uint8_t *dst, size_t n) {
     return got;
 }
 
-static void vq_apply_delta(uint8_t *idx_dst, uint32_t idx_bytes,
-                           const uint8_t *src, const uint8_t *end) {
-    uint32_t pos = 0u;
-    while ((size_t)(end - src) >= 4u) {
-        const uint32_t skip = (uint32_t)rd_u16le(src);
-        const uint32_t run  = (uint32_t)rd_u16le(src + 2);
-        src += 4;
-        if (skip > idx_bytes - pos) break;
-        pos += skip;
-        if (run > 0u) {
-            if ((size_t)(end - src) < run || run > idx_bytes - pos) break;
-            shz_memcpy(idx_dst + pos, src, run);
-            src += run;
-            pos += run;
-        }
-    }
-}
-
 static bool vq_probe(const char *path) {
     return dcv_codec_has_ext(path, ".vqv");
 }
@@ -162,41 +140,29 @@ static int vq_open(dcv_vcodec_t *v, const char *path,
     p->file_size = (fsz > 0) ? (uint64_t)fsz : 0ull;
 
     if (vq_read_exact(p, hdr, VQV_HEADER_BYTES) != VQV_HEADER_BYTES ||
-        hdr[0] != 'V' || hdr[1] != 'Q' || hdr[2] != 'V' ||
-        (hdr[3] != '1' && hdr[3] != '2')) {
+        hdr[0] != 'V' || hdr[1] != 'Q' || hdr[2] != 'V' || hdr[3] != '1') {
         v->priv = p;
         vq_close(v);
         return -1;
     }
 
-    p->version        = (uint8_t)(hdr[3] - '0');
-    p->width          = rd_u16le(hdr + 4);
-    p->height         = rd_u16le(hdr + 6);
-    p->tex_dim        = rd_u16le(hdr + 8);
-    p->fps_num        = rd_u16le(hdr + 10);
-    p->fps_den        = rd_u16le(hdr + 12);
-    p->frame_count    = rd_u32le(hdr + 16);
-    p->tile_idx_bytes = rd_u32le(hdr + 20);
-    if (p->version == 2u) {
-        p->tiles_x = (uint8_t)rd_u16le(hdr + 24);
-        p->tiles_y = (uint8_t)rd_u16le(hdr + 26);
-    } else {
-        p->tiles_x = 1u;
-        p->tiles_y = 1u;
-    }
-    p->tile_count = (uint8_t)(p->tiles_x * p->tiles_y);
+    p->width       = rd_u16le(hdr + 4);
+    p->height      = rd_u16le(hdr + 6);
+    p->tex_dim     = rd_u16le(hdr + 8);
+    p->fps_num     = rd_u16le(hdr + 10);
+    p->fps_den     = rd_u16le(hdr + 12);
+    p->frame_count = rd_u32le(hdr + 16);
+    p->idx_bytes   = rd_u32le(hdr + 20);
 
     if (p->width == 0u || p->height == 0u ||
-        p->tiles_x == 0u || p->tiles_y == 0u || p->tile_count > VQV_MAX_TILES ||
         (p->tex_dim != 256u && p->tex_dim != 512u && p->tex_dim != 1024u) ||
-        p->tile_idx_bytes != (uint32_t)((p->tex_dim >> 1) * (p->tex_dim >> 1))) {
+        p->idx_bytes != (uint32_t)((p->tex_dim >> 1) * (p->tex_dim >> 1))) {
         v->priv = p;
         vq_close(v);
         return -1;
     }
 
-    p->tile_total_bytes = VQV_CODEBOOK_BYTES + p->tile_idx_bytes;
-    p->vq_total_bytes   = p->tile_total_bytes * (uint32_t)p->tile_count;
+    p->vq_total_bytes = VQV_CODEBOOK_BYTES + p->idx_bytes;
     p->vq_buf = (uint8_t *)dcv_aligned_zalloc32(p->vq_total_bytes);
     p->pkt_cap = (size_t)p->vq_total_bytes + 4096u;
     p->pkt_buf = (uint8_t *)malloc(p->pkt_cap);
@@ -226,8 +192,9 @@ static int vq_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
     vq_priv_t *p = (vq_priv_t *)v->priv;
     uint8_t phdr[VQV_PKT_HDR_BYTES];
     uint32_t payload_bytes;
-    uint8_t frame_type, cb_mask;
+    uint8_t frame_type, has_cb;
     const uint8_t *src, *end;
+    uint8_t *idx_dst;
     uint64_t t0 = 0ull, dt = 0ull;
     uint64_t io0;
 
@@ -246,7 +213,7 @@ static int vq_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
 
     payload_bytes = rd_u32le(phdr + 0);
     frame_type    = phdr[4];
-    cb_mask       = phdr[5];
+    has_cb        = phdr[5];
 
     if (payload_bytes > p->pkt_cap) {
         uint8_t *nb = (uint8_t *)realloc(p->pkt_buf, payload_bytes);
@@ -263,46 +230,37 @@ static int vq_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
     src = p->pkt_buf;
     end = p->pkt_buf + payload_bytes;
 
-    if (p->version == 1u) {
-        uint8_t *idx_dst = p->vq_buf + VQV_CODEBOOK_BYTES;
-        if (cb_mask) {
-            if ((size_t)(end - src) < VQV_CODEBOOK_BYTES) {
-                v->eof = 1u;
-                return 0;
-            }
-            shz_memcpy(p->vq_buf, src, VQV_CODEBOOK_BYTES);
-            src += VQV_CODEBOOK_BYTES;
+    if (has_cb) {
+        if ((size_t)(end - src) < VQV_CODEBOOK_BYTES) {
+            v->eof = 1u;
+            return 0;
         }
-        if (frame_type == 0u) {
-            const size_t rem = (size_t)(end - src);
-            const size_t copy_n = (rem < p->tile_idx_bytes) ? rem : p->tile_idx_bytes;
-            if (copy_n > 0u) shz_memcpy(idx_dst, src, copy_n);
-        } else {
-            vq_apply_delta(idx_dst, p->tile_idx_bytes, src, end);
+        shz_memcpy(p->vq_buf, src, VQV_CODEBOOK_BYTES);
+        src += VQV_CODEBOOK_BYTES;
+    }
+
+    idx_dst = p->vq_buf + VQV_CODEBOOK_BYTES;
+    if (frame_type == 0u) {
+        /* Keyframe: copy raw Morton-twiddled index block. */
+        const size_t rem = (size_t)(end - src);
+        const size_t copy_n = (rem < p->idx_bytes) ? rem : p->idx_bytes;
+        if (copy_n > 0u) {
+            shz_memcpy(idx_dst, src, copy_n);
         }
     } else {
-        /* VQV2: per-tile independent 2048B codebook + keyframe/delta indices. */
-        uint32_t t;
-        for (t = 0u; t < (uint32_t)p->tile_count; t++) {
-            uint8_t *tbase = p->vq_buf + (size_t)t * p->tile_total_bytes;
-            uint8_t *idx_dst = tbase + VQV_CODEBOOK_BYTES;
-            if (cb_mask & (uint8_t)(1u << t)) {
-                if ((size_t)(end - src) < VQV_CODEBOOK_BYTES) break;
-                shz_memcpy(tbase, src, VQV_CODEBOOK_BYTES);
-                src += VQV_CODEBOOK_BYTES;
-            }
-            if (frame_type == 0u) {
-                if ((size_t)(end - src) < p->tile_idx_bytes) break;
-                shz_memcpy(idx_dst, src, p->tile_idx_bytes);
-                src += p->tile_idx_bytes;
-            } else {
-                uint32_t dlen;
-                if ((size_t)(end - src) < 4u) break;
-                dlen = rd_u32le(src);
-                src += 4;
-                if ((size_t)(end - src) < dlen) break;
-                vq_apply_delta(idx_dst, p->tile_idx_bytes, src, src + dlen);
-                src += dlen;
+        /* Delta frame: apply (skip_u16, run_u16, bytes[run]) patches. */
+        uint32_t pos = 0u;
+        while ((size_t)(end - src) >= 4u) {
+            const uint32_t skip = (uint32_t)rd_u16le(src);
+            const uint32_t run  = (uint32_t)rd_u16le(src + 2);
+            src += 4;
+            if (skip > p->idx_bytes - pos) break;
+            pos += skip;
+            if (run > 0u) {
+                if ((size_t)(end - src) < run || run > p->idx_bytes - pos) break;
+                shz_memcpy(idx_dst + pos, src, run);
+                src += run;
+                pos += run;
             }
         }
     }
@@ -324,8 +282,6 @@ static int vq_decode_video(dcv_vcodec_t *v, dcv_codec_frame_t *out) {
     out->vq_bytes        = p->vq_total_bytes;
     out->vq_tex_dim      = p->tex_dim;
     out->is_vq           = 1u;
-    out->vq_tiles_x      = p->tiles_x;
-    out->vq_tiles_y      = p->tiles_y;
     out->frame_index     = v->frame_index++;
     out->decode_us       = (uint32_t)dt;
     out->stream_byte_off = p->stream_off;
@@ -342,6 +298,7 @@ static size_t vq_read_audio_pcm(dcv_vcodec_t *v, uint8_t *dst, size_t max_bytes)
 
 static int vq_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {
     vq_priv_t *p = (vq_priv_t *)v->priv;
+    (void)target_sec; (void)duration_sec;
     const float fps = (v->fps > 1.0f) ? v->fps : 24.0f;
     uint32_t target_frame;
     uint32_t idx = 0u, key_idx = 0u;
@@ -351,12 +308,14 @@ static int vq_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {
     (void)duration_sec;
 
     if (!p || !p->fp) return -1;
+    /* Rewind cleanly to frame 0 (delta-VQ requires keyframe sync). */
     if (target_sec < 0.0f) target_sec = 0.0f;
     target_frame = (uint32_t)(target_sec * fps + 0.5f);
     if (p->frame_count > 0u && target_frame >= p->frame_count) {
         target_frame = p->frame_count - 1u;
     }
 
+    /* Fast packet-header scan to locate the nearest keyframe <= target_frame. */
     fseek(p->fp, (long)VQV_HEADER_BYTES, SEEK_SET);
     while (idx <= target_frame) {
         uint32_t plen;
@@ -364,7 +323,7 @@ static int vq_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {
             break;
         }
         plen = rd_u32le(phdr + 0);
-        if (phdr[4] == 0u && phdr[5] != 0u) {
+        if (phdr[4] == 0u && phdr[5] != 0u) { /* Keyframe with codebook */
             key_off = cur_off;
             key_idx = idx;
         }
@@ -378,10 +337,13 @@ static int vq_seek_sec(dcv_vcodec_t *v, float target_sec, float duration_sec) {
     fseek(p->fp, (long)key_off, SEEK_SET);
     p->io_len = 0u;
     p->io_pos = 0u;
+    p->stream_off = VQV_HEADER_BYTES;
     p->stream_off = key_off;
     v->eof = 0u;
+    v->frame_index = 0u;
     v->frame_index = key_idx;
 
+    /* Catch up delta frames from key_idx to target_frame (leaving target_frame ready). */
     while (v->frame_index < target_frame && !v->eof) {
         dcv_codec_frame_t dummy;
         if (vq_decode_video(v, &dummy) <= 0) break;

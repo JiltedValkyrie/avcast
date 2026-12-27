@@ -522,17 +522,13 @@ static int open_playlist_entry(uint32_t idx, al_output_mode_t audio_mode,
 
         if (g_pvr.initialized &&
             (g_pvr.video_w != mf.width || g_pvr.video_h != mf.height ||
-             g_pvr.is_vq != mf.is_vq ||
-             (mf.is_vq && (g_pvr.tex_w != mf.vq_tex_dim ||
-                           g_pvr.vq_tiles_x != mf.vq_tiles_x ||
-                           g_pvr.vq_tiles_y != mf.vq_tiles_y)))) {
+             g_pvr.is_vq != mf.is_vq || (mf.is_vq && g_pvr.tex_w != mf.vq_tex_dim))) {
             pvr_sync_if_busy();
             sh4der_mpeg2_pvr_free(&g_pvr);
         }
         if (!g_pvr.initialized) {
             int prc = mf.is_vq
-                ? sh4der_mpeg2_pvr_init_vq(&g_pvr, mf.width, mf.height, mf.vq_tex_dim,
-                                           mf.vq_tiles_x, mf.vq_tiles_y)
+                ? sh4der_mpeg2_pvr_init_vq(&g_pvr, mf.width, mf.height, mf.vq_tex_dim)
                 : sh4der_mpeg2_pvr_init(&g_pvr, mf.width, mf.height);
             if (prc != 0) {
                 printf("dcv: open_entry pvr_init failed %lux%lu\n",

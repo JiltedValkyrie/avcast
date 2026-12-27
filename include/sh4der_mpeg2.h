@@ -447,8 +447,7 @@ uint32_t sh4der_mpeg2_ring_queued(const sh4der_mpeg2_ring_t *r);
 /* Dreamcast PVR2 + HACC backend (multi-slot VRAM streaming ring)           */
 /* ------------------------------------------------------------------------ */
 
-#define SH4DER_MPEG2_PVR_MAX_SLOTS    16u
-#define SH4DER_MPEG2_PVR_MAX_VQ_TILES  8u
+#define SH4DER_MPEG2_PVR_MAX_SLOTS  16u
 
 /** \brief Queued VRAM display entry for zero-copy streaming playback. */
 typedef struct sh4der_mpeg2_pvr_qitem {
@@ -476,15 +475,12 @@ typedef struct sh4der_mpeg2_pvr {
     uint32_t       mb_h;
     uint8_t        use_stride;
     uint8_t        is_vq;
-    uint8_t        vq_tiles_x;
-    uint8_t        vq_tiles_y;
+    uint8_t        pad_stride[2];
     size_t         vq_bytes;
-    size_t         vq_tile_bytes;
 
     /* Multi-slot VRAM YUV422 streaming pool (auto-sized from pvr_mem_available()). */
     pvr_ptr_t      vram_tex[SH4DER_MPEG2_PVR_MAX_SLOTS];
     pvr_poly_hdr_t hdr_vram_op[SH4DER_MPEG2_PVR_MAX_SLOTS];
-    pvr_poly_hdr_t hdr_vq_tile[SH4DER_MPEG2_PVR_MAX_SLOTS][SH4DER_MPEG2_PVR_MAX_VQ_TILES];
     uint32_t       slot_last_scene[SH4DER_MPEG2_PVR_MAX_SLOTS];
     uint32_t       vram_cap;
     uint8_t        vram_write_next;
@@ -541,9 +537,9 @@ void sh4der_mpeg2_pvr_prof_take(sh4der_mpeg2_pvr_t *p, sh4der_mpeg2_pvr_prof_t *
 /** \brief Allocate VRAM YUV422 streaming ring, staging row, and PVR2 headers. */
 int sh4der_mpeg2_pvr_init(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h);
 
-/** \brief Allocate VRAM native PowerVR2 VQ streaming ring (single VQV1 or tiled VQV2). */
+/** \brief Allocate VRAM native PowerVR2 VQ streaming ring (RGB565 | VQ | TWIDDLED). */
 int sh4der_mpeg2_pvr_init_vq(sh4der_mpeg2_pvr_t *p, uint32_t video_w, uint32_t video_h,
-                             uint32_t tex_dim, uint32_t tiles_x, uint32_t tiles_y);
+                             uint32_t tex_dim);
 
 /** \brief Stream one native PowerVR2 VQ frame into a free VRAM slot and queue it. */
 int sh4der_mpeg2_pvr_ring_push_vq(sh4der_mpeg2_pvr_t *p,
