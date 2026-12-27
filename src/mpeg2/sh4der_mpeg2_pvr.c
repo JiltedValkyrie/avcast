@@ -366,6 +366,9 @@ static void upload_yuv420_slot(sh4der_mpeg2_pvr_t *p, uint8_t slot,
     void *sq_base;
 
     pvr_wait_yuv_done(p);
+    /* TA-only sync (<0.5 ms) so PVR_TA_YUV_CONV never collides with an in-flight
+       polygon list in Holly's TA FIFO (eliminates half-drawn YUV frame glitches). */
+    pvr_wait_ready();
     irq = irq_disable();
     p->yuv_submit_seq = g_yuv_done_seq + 1u;
     p->yuv_in_flight = 1u;

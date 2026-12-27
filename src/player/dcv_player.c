@@ -1203,8 +1203,17 @@ int main(void) {
                 const uint32_t prev_fidx = g_frame.frame_index;
                 int got = 0;
 
-                /* 1. Zero-copy pop straight from VRAM streaming ring. */
+                /* 1. Zero-copy pop straight from VRAM streaming ring (drop stale frames if lagging). */
                 if (sh4der_mpeg2_pvr_ring_pop(&g_pvr, &g_frame) > 0) {
+                    int drop_guard = 0;
+                    while (lag_ms > 180 && sh4der_mpeg2_pvr_ring_queued(&g_pvr) > 0u &&
+                           drop_guard++ < 4) {
+                        const uint64_t cur_vid_us = (g_frame.frame_index >= g_vid_frame_base)
+                            ? (uint64_t)(g_frame.frame_index - g_vid_frame_base) * (uint64_t)period
+                            : 0ull;
+                        if ((int64_t)clock_us - (int64_t)cur_vid_us <= 60000ll) break;
+                        (void)sh4der_mpeg2_pvr_ring_pop(&g_pvr, &g_frame);
+                    }
                     g_vid_has_pts = 0u;
                     got = 1;
                 } else if (g_vcodec.id == DCV_VCODEC_MPEG2 && m2 && g_ring.enabled && sh4der_mpeg2_ring_queued(&g_ring) > 0u) {
