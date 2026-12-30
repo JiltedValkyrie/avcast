@@ -11,6 +11,7 @@ Steps:
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -45,7 +46,7 @@ def codec_build_spec(vcodecs: set, acodecs: set, has_ffmpeg: bool) -> dict:
         f"-DDCV_ENABLE_ACODEC_MP2={1 if en_mp2 else 0}",
         f"-DDCV_ENABLE_ACODEC_AAC={1 if en_aac else 0}",
     ]
-    srcs = ["src/codecs/dcv_codec.c"]
+    srcs = ["src/codecs/dcv_codec.c", "src/audio/dcv_audio_clock.c"]
     dc_asm_srcs = ["src/mpeg2/sh4_mpeg2_asm.S"]
     if "mpeg2" in vcodecs:
         srcs.append("src/codecs/video/dcv_vcodec_mpeg2.c")
@@ -289,7 +290,7 @@ def step_host_test(cfg: dict, vcodecs: set, acodecs: set) -> None:
         f'-I "{ksma}/include" '
         f'-I "{hacc}/include" '
         f'-I "{alab}/src/effects" '
-        f'tests/host_test.c '
+        f'tests/host_test.c tests/mp4_input_test.c tests/audio_clock_test.c '
         f'src/mpeg2/sh4der_mpeg2_dec.c '
         f'src/mpeg2/sh4der_mpeg2_ring.c '
         f'{spec["srcs"]} '
@@ -303,12 +304,25 @@ def step_host_test(cfg: dict, vcodecs: set, acodecs: set) -> None:
     ])
 
 
+def sh4zam_dc_flags(cfg: dict) -> tuple[str, str]:
+    """Use the installed KOS port or a matched external header/archive pair."""
+    archive = cfg.get("SH4ZAM_LIB", "").strip()
+    if not archive:
+        return "", "-lsh4zam"
+    checkout = cfg.get("SH4ZAM_DIR", "").strip()
+    if not checkout or not Path(archive).is_file() or not (Path(checkout) / "include").is_dir():
+        raise SystemExit("SH4ZAM_LIB requires an existing archive and matching SH4ZAM_DIR headers")
+    include = shlex.quote(to_msys(Path(checkout) / "include"))
+    library = shlex.quote(to_msys(Path(archive)))
+    return "-isystem " + include, library
+
+
 def step_dc_elf(cfg: dict, vcodecs: set, acodecs: set) -> None:
     refuse_c(BUILD_DIR)
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     bash = Path(cfg["MSYS2_BASH"])
     kos = to_msys(Path(cfg["KOS_BASE"]))
-    shz = to_msys(Path(cfg["SH4ZAM_DIR"]))
+    shz_include, shz_library = sh4zam_dc_flags(cfg)
     pvr = to_msys(Path(cfg["SH4DER_PVR_DIR"]))
     ksma = to_msys(Path(cfg["KOSMATHS_DIR"]))
     hacc = to_msys(Path(cfg["HACC_DIR"]))
@@ -340,20 +354,19 @@ def step_dc_elf(cfg: dict, vcodecs: set, acodecs: set) -> None:
         '-freorder-blocks-algorithm=simple -fipa-pta -flto=auto -ffat-lto-objects)',
         f'objdir="{to_msys(BUILD_TMP)}"',
         f'includes=({spec["defines"]} {ff_inc_args}-I include -I src/mpeg2 -I "{pvr}/include" -I "{ksma}/include" '
-        f'-isystem "{shz}/include" -I "{hacc}/include" -I "{alab}/src/effects")',
+        f'{shz_include} -I "{hacc}/include" -I "{alab}/src/effects")',
         'objects=()',
         'for src in src/player/dcv_player.c src/player/dcv_hud.c src/player/dcv_vmu.c src/player/dcv_vmu_lcd.c '
         'src/mpeg2/sh4der_mpeg2_dec.c src/mpeg2/sh4der_mpeg2_ring.c '
         f'src/mpeg2/sh4der_mpeg2_pvr.c {spec["srcs"]} {spec["dc_asm_srcs"]} '
         'src/audio/dcv_audio.c '
-        f'"{pvr}/src/sh4der_pvrx.c" "{shz}/source/sh4/shz_mem_sh4.s" '
-        f'"{shz}/source/sh4/shz_xmtrx_sh4.s"; do',
+        f'"{pvr}/src/sh4der_pvrx.c"; do',
         '    obj="$objdir/${src##*/}.o"',
         '    kos-cc "${flags[@]}" -Wextra -std=gnu11 "${includes[@]}" -c "$src" -o "$obj"',
         '    objects+=("$obj")',
         'done',
         'kos-cc "${flags[@]}" "${objects[@]}" '
-        f'{ff_lib}-lm -o "{to_msys(elf)}"',
+        f'{shz_library} {ff_lib}-lm -o "{to_msys(elf)}"',
         'export PATH="/opt/toolchains/dc/sh-elf/bin:$PATH"',
         f'ls -la "{to_msys(elf)}"',
         f'sh-elf-size "{to_msys(elf)}"',

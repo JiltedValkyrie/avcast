@@ -18,6 +18,7 @@
 
 #include "sh4der_mpeg2.h"
 #include "dcv_audio.h"
+#include "dcv_audio_clock.h"
 #include "dcv_codec.h"
 #include "dcv_hud.h"
 #include "dcv_vmu.h"
@@ -332,8 +333,12 @@ static uint64_t get_audio_clock_us(void) {
         const uint64_t delta_b = (g_wav_played_bytes >= g_wav_played_base)
                                      ? (g_wav_played_bytes - g_wav_played_base)
                                      : 0ull;
-        const uint64_t frames = delta_b / (uint64_t)(g_wav_ch * 2u);
-        const uint64_t us = (frames * 1000000ull) / (uint64_t)g_wav_rate;
+        uint64_t frames = 0u;
+        /* KOS exposes submitted PCM bytes here; physical consumption still needs a cursor API. */
+        if (!dcv_audio_bytes_to_frames(DCV_AUDIO_SAMPLE_PCM16, g_wav_ch, delta_b, &frames)) {
+            return now - g_vid_time_base_us;
+        }
+        const uint64_t us = dcv_audio_frames_to_us(frames, g_wav_rate);
         const uint64_t base_us = (us > 90000ull) ? (us - 90000ull) : 0ull;
         uint64_t interp = (now > g_audio_last_adv_us) ? (now - g_audio_last_adv_us) : 0ull;
         if (interp > 120000ull) {

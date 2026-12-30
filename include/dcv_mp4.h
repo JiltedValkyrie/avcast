@@ -83,6 +83,11 @@ typedef struct dcv_mp4_packet {
     uint8_t *data;         /* points into demuxer's reusable packet buffer */
 } dcv_mp4_packet_t;
 
+/* Read up to bytes at an absolute offset. Short reads are retried until complete.
+   Return zero on failure/EOF and never return more than bytes. Destination alignment
+   is arbitrary. The caller retains ownership of ctx and any associated file handle. */
+typedef size_t (*dcv_mp4_read_at_fn)(void *ctx, uint64_t offset, uint8_t *dst, size_t bytes);
+
 typedef struct dcv_mp4 {
     FILE            *fp;
     uint64_t         file_size;
@@ -91,9 +96,16 @@ typedef struct dcv_mp4 {
     uint8_t         *pkt_buf;
     size_t           pkt_cap;
     float            fps;
+    dcv_mp4_read_at_fn read_at;
+    void             *read_ctx;
+    uint8_t           input_error; /* Latched read failure used to reject incomplete metadata. */
 } dcv_mp4_t;
 
 int  dcv_mp4_open(dcv_mp4_t *m, const char *path);
+/* Open borrowed input using an absolute-offset callback and known byte length.
+   Close the previous demuxer before opening again. close() releases demuxer allocations
+   but does not close or free the borrowed input. Keep ctx alive through close(). */
+int  dcv_mp4_open_cb(dcv_mp4_t *m, dcv_mp4_read_at_fn read_at, void *ctx, uint64_t file_size);
 void dcv_mp4_close(dcv_mp4_t *m);
 
 /* Returns 1 on packet read, 0 on EOF, <0 on error. */
