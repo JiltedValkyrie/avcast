@@ -32,6 +32,27 @@ static uint32_t wav_read_u32_le(const uint8_t *b) {
            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
+/* Extensible PCM keeps the same sample layout but carries its PCM GUID after fmt fields. */
+static bool wav_pcm16_format(FILE *fp, const uint8_t *fmt, uint32_t bytes,
+                            uint32_t *consumed) {
+    if (fmt[14] != 16u || fmt[15] != 0u) return false;
+    *consumed = 16u;
+    if (fmt[0] == 1u && fmt[1] == 0u) return true;
+    if (fmt[0] == 0xfeu && fmt[1] == 0xffu && bytes >= 40u) {
+        uint8_t extra[24];
+        if (fread(extra, 1u, sizeof(extra), fp) != sizeof(extra)) return false;
+        const uint32_t extension = (uint32_t)extra[0] | ((uint32_t)extra[1] << 8u);
+        const uint32_t valid_bits = (uint32_t)extra[2] | ((uint32_t)extra[3] << 8u);
+        *consumed = 40u;
+        return extension >= 22u && extension <= bytes - 18u && valid_bits <= 16u
+               && wav_read_u32_le(extra + 8u) == 1u
+               && wav_read_u32_le(extra + 12u) == 0x00100000u
+               && wav_read_u32_le(extra + 16u) == 0xaa000080u
+               && wav_read_u32_le(extra + 20u) == 0x719b3800u;
+    }
+    return false;
+}
+
 static bool wav_probe_file(const char *path) {
     return dcv_codec_has_ext(path, ".wav");
 }
@@ -80,7 +101,18 @@ static int wav_open_file(dcv_acodec_t *a, const char *path) {
             }
             a->channels = (uint32_t)fbuf[2] | ((uint32_t)fbuf[3] << 8);
             a->sample_rate = wav_read_u32_le(fbuf + 4);
-            if (csz > 16u) fseek(p->fp, (long)((csz - 16u + 1u) & ~1u), SEEK_CUR);
+            uint32_t format_bytes = 0u;
+            /* read_pcm emits PCM16 only. Compressed and float WAVE require other backends. */
+            if (!wav_pcm16_format(p->fp, fbuf, csz, &format_bytes)
+                || a->channels == 0u || a->channels > 2u
+                || ((uint32_t)fbuf[12] | ((uint32_t)fbuf[13] << 8)) != a->channels * 2u) {
+                fclose(p->fp);
+                free(p);
+                return -1;
+            }
+            if (csz > format_bytes) {
+                fseek(p->fp, (long)((csz - format_bytes + 1u) & ~1u), SEEK_CUR);
+            }
             found_fmt = 1;
         } else if (chdr[0] == 'd' && chdr[1] == 'a' && chdr[2] == 't' && chdr[3] == 'a') {
             long pos = ftell(p->fp);

@@ -894,14 +894,18 @@ int main(int argc, char **argv) {
 #endif
 #if DCV_ENABLE_VCODEC_MP4
     const char *mp4 = getenv("DCV_TEST_MP4");
+    extern int dcv_test_mp4_input(void);
+    extern int dcv_test_mp4_path(const char *path);
 #endif
     int errs = 0;
+    extern int dcv_test_audio_clock(void);
 
     errs += test_idct_int32();
     errs += test_idct_dc();
     errs += test_ksma_kernels();
     errs += test_prof_and_ksma_extra();
     errs += test_audio_modes();
+    errs += dcv_test_audio_clock();
     errs += test_playlist_parser();
     errs += test_vmu_state();
     errs += test_vmu_lcd();
@@ -915,6 +919,8 @@ int main(int argc, char **argv) {
     errs += test_media_decode("test_mpeg1_ps", mpg);
 #endif
 #if DCV_ENABLE_VCODEC_MP4
+    errs += dcv_test_mp4_input();
+    if (mp4 != NULL) errs += dcv_test_mp4_path(mp4);
     errs += test_media_decode("test_mp4_h264", mp4);
 #endif
 

@@ -69,6 +69,7 @@ AVCast's pipeline was chosen by direct Dreamcast silicon shootout across 5 stage
 |---|---|---|
 | `KOS_BASE` | KallistiOS (`-m4-single`) | Dreamcast OS, PVR2, AICA `snd_stream`, SQ lock |
 | `SH4ZAM_DIR` | SH4ZAM | `shz_sq_memcpy32`, `shz_invf_fsrra`, `shz_clampf`, `SHZ_PREFETCH` |
+| `SH4ZAM_LIB` | Optional matching static archive | Dreamcast override for the installed KOS port |
 | `KOSMATHS_DIR` | KOSMOS Maths (`kosmaths`) | `ksma_idct8x8_int32`, `ksma_idct2x2_q4_regs`, `ksma_block2d.h`, `ksma_fill.h`, `ksma_pcm.h`, `ksma_sqsend.h` |
 | `SH4DER_PVR_DIR` | SH4DER-PVR | `sh4der_pvrx` scene/wait/TA-error hooks, `sh4der_sqsend`, `sh4der_fault` |
 | `HACC_DIR` | HACC | `hacc_sq_rect`, `hacc_alu_t` (ACC2 post pass), Saira Bold 20px font |
@@ -76,6 +77,11 @@ AVCast's pipeline was chosen by direct Dreamcast silicon shootout across 5 stage
 | `MKDCDISC` | `mkdcdisc` | Unpadded GDEmu CDI builder (`-N`) |
 
 ### 2. Fetch Dependencies & Configure Local Paths
+
+Dreamcast builds link the complete installed SH4ZAM port with `-lsh4zam`. For a pinned
+external build, set both `SH4ZAM_DIR` and `SH4ZAM_LIB` to matching headers and a complete
+Dreamcast archive. The host tests use `SH4ZAM_DIR` for their software implementation.
+Keep the external archive built with the configured KOS FPU ABI.
 
 ```bash
 # Full setup (all libs + minimal host & Dreamcast FFmpeg for .MP4 / MP2 / AAC)
@@ -217,6 +223,30 @@ sh4der_mpeg2_ring_preroll(&ring, &dec, 350000u);
 
 In the reference player, the timeline scrubber renders a **YouTube-style grey buffer bar** past the accent playhead showing how far ahead the VRAM + RAM rings are buffered.
 
+### Borrowed MP4 input (`include/dcv_mp4.h`)
+
+`dcv_mp4_open_cb` accepts an absolute-offset read callback, a borrowed context and a known
+file length. Both the MP4 tables and compressed packets use this callback. Short reads are
+retried. A zero return, an oversized return or a request outside the declared length fails
+the read. Opening rejects metadata if any underlying read failed.
+
+The callback destination may have any byte alignment. Disc integrations can read into their
+own unaligned bounce buffer and copy to the destination through SH4ZAM. Keep the context
+and its resources alive through `dcv_mp4_close`. The demuxer releases its own tables and
+packet buffer. The input owner closes or frees the borrowed source after that call.
+
+`dcv_mp4_open` retains pathname-based file ownership and uses the same parser and packet
+path. Close a demuxer before reopening it. A failed packet read leaves its sample cursor in
+place for a retry. Read callbacks are synchronous. All calls on one demuxer require external
+serialization. The callback and context add two pointers plus a read-error flag to each
+demuxer. Recompile callers after updating the public struct.
+The checked SH-4 `-m4-single` layout is 1,300 bytes, including 12 bytes for the callback
+fields and their padding.
+
+The MP4 host tests exercise short reads, metadata truncation, failure recovery, seek and
+out-of-range sample offsets. With a supplied MP4, the suite also compares the first 32 video
+packets and timestamps from both open paths.
+
 ### Audio Lab (`include/dcv_audio.h`)
 
 ```c
@@ -236,6 +266,38 @@ dcv_audio_reset(&audio);
 ```
 
 ---
+
+### Sample-frame clock (`include/dcv_audio_clock.h`)
+
+`dcv_audio_clock_t` maps an unwrapped consumed-frame counter to a media timestamp. One
+frame is one simultaneous sample per channel. Initialize the sample rate, current backend
+counter and media origin with `dcv_audio_clock_init`, then supply observations with
+`dcv_audio_clock_update`. `dcv_audio_clock_time_us` returns the last observed media position.
+
+Pause and resume each capture the backend cursor. Frames consumed while paused are excluded
+from media time. Regressing counters fail without changing state. Reinitialize at the saved
+media position when a backend resets its counter, or at the new position after seeking.
+Convert wrapping hardware cursors to a monotonic count before calling this API. Calls on
+one clock require external serialization.
+
+`dcv_audio_bytes_to_frames` handles cumulative encoded bytes for PCM16, PCM8 and packed
+4-bit AICA ADPCM. Byte counts use the channel count and encoded sample width. Partial frames
+round down. `dcv_audio_frames_to_us` avoids intermediate multiplication overflow and
+saturates at `UINT64_MAX`. The clock owns no heap memory and has no hardware callbacks.
+Its state contains four 64-bit counts, a 32-bit sample rate and a pause flag, totaling 40
+bytes on the checked SH-4 and host ABIs.
+
+The standalone `examples/audio_clock.c` demonstrates one second of consumed frames followed
+by pause/resume. Compile it with `src/audio/dcv_audio_clock.c` and the public include path.
+Production integrations supply actual consumed-frame observations from their audio backend.
+
+The reference KOS player uses the shared PCM byte/frame conversion in its existing queue
+estimate. A physical stream sample cursor still needs a KOS backend API. The public clock
+does not infer actual consumption from queued bytes or wall time.
+
+The WAV audio codec accepts mono/stereo PCM16, including PCM WAVE extensible headers. It
+rejects compressed or floating WAVE before the PCM read/DSP path. AICA ADPCM playback needs
+an encoded stream backend. ADPCM byte/frame accounting alone performs no decompression.
 
 ## Audio Lab Output Modes
 

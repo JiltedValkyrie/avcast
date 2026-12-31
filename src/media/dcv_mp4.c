@@ -43,15 +43,33 @@ static uint64_t rd_be64(const uint8_t *p) {
     (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
      ((uint32_t)(uint8_t)(c) << 8)  |  (uint32_t)(uint8_t)(d))
 
-static int file_read_at(FILE *fp, uint64_t off, void *dst, size_t n) {
-    uint64_t t0;
-    size_t got;
-    if (off > 0x7fffffffu) return -1;
-    if (fseek(fp, (long)off, SEEK_SET) != 0) return -1;
-    t0 = mp4_now_us();
-    got = fread(dst, 1u, n, fp);
-    dcv_prof_add_io(mp4_now_us() - t0, got);
-    return (got == n) ? 0 : -1;
+static size_t file_read_cb(void *ctx, uint64_t off, uint8_t *dst, size_t bytes) {
+    FILE *const fp = ctx;
+    if (off > 0x7fffffffu || fseek(fp, (long)off, SEEK_SET) != 0) return 0u;
+    return fread(dst, 1u, bytes, fp);
+}
+
+/* All parser and packet reads share the same bounds and short-read handling. */
+static int input_read_at(dcv_mp4_t *m, uint64_t off, void *dst, size_t bytes) {
+    const uint64_t started = mp4_now_us();
+    size_t total = 0u;
+    if (off > m->file_size || bytes > m->file_size - off) {
+        m->input_error = 1u;
+        return -1;
+    }
+    while (total < bytes) {
+        const size_t want = bytes - total;
+        const size_t got = m->read_at(m->read_ctx, off + total, (uint8_t *)dst + total, want);
+        if (got == 0u || got > want) {
+            m->input_error = 1u;
+            dcv_prof_add_io(mp4_now_us() - started, total);
+            return -1;
+        }
+        total += got;
+        dcv_codec_heartbeat();
+    }
+    dcv_prof_add_io(mp4_now_us() - started, total);
+    return 0;
 }
 
 static void track_free(dcv_mp4_track_t *t) {
@@ -216,45 +234,46 @@ static void parse_stsd(dcv_mp4_track_t *t, const uint8_t *buf, size_t len) {
     }
 }
 
-static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t) {
+static int parse_stbl(dcv_mp4_t *m, uint64_t start, uint64_t end, dcv_mp4_track_t *t) {
     uint64_t pos = start;
-    while (pos + 8u <= end) {
+    while (pos <= end && end - pos >= 8u) {
         uint8_t hdr[16];
         uint64_t bsz, pay_off, pay_len;
         uint32_t bcc;
         dcv_codec_heartbeat();
-        if (file_read_at(fp, pos, hdr, 8u) != 0) return -1;
+        if (input_read_at(m, pos, hdr, 8u) != 0) return -1;
         bsz = rd_be32(hdr);
         bcc = rd_be32(hdr + 4u);
         pay_off = pos + 8u;
-        if (bsz == 1u && pos + 16u <= end) {
-            if (file_read_at(fp, pos + 8u, hdr + 8u, 8u) != 0) return -1;
+        if (bsz == 1u && end - pos >= 16u) {
+            if (input_read_at(m, pos + 8u, hdr + 8u, 8u) != 0) return -1;
             bsz = rd_be64(hdr + 8u);
             pay_off = pos + 16u;
         } else if (bsz == 0u) {
             bsz = end - pos;
         }
-        if (bsz < (pay_off - pos) || pos + bsz > end) break;
+        if (bsz < (pay_off - pos) || bsz > end - pos) break;
         pay_len = pos + bsz - pay_off;
 
         if (bcc == FOURCC('s', 't', 's', 'd') && pay_len >= 16u && pay_len <= 65536u) {
             uint8_t *tmp = (uint8_t *)malloc((size_t)pay_len);
             if (tmp) {
-                if (file_read_at(fp, pay_off, tmp, (size_t)pay_len) == 0) {
+                if (input_read_at(m, pay_off, tmp, (size_t)pay_len) == 0) {
                     parse_stsd(t, tmp, (size_t)pay_len);
                 }
                 free(tmp);
             }
         } else if (bcc == FOURCC('s', 't', 't', 's') && pay_len >= 8u) {
             uint8_t h8[8];
-            if (file_read_at(fp, pay_off, h8, 8u) == 0) {
+            if (input_read_at(m, pay_off, h8, 8u) == 0) {
                 uint32_t cnt = rd_be32(h8 + 4u);
                 if (cnt > 0u && (uint64_t)cnt * 8u + 8u <= pay_len) {
                     uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 8u);
                     free(t->stts);
                     t->stts_count = 0u;
                     t->stts = (dcv_mp4_stts_entry_t *)malloc((size_t)cnt * sizeof(dcv_mp4_stts_entry_t));
-                    if (raw && t->stts && file_read_at(fp, pay_off + 8u, raw, (size_t)cnt * 8u) == 0) {
+                    if (raw && t->stts &&
+                        input_read_at(m, pay_off + 8u, raw, (size_t)cnt * 8u) == 0) {
                         uint32_t i;
                         t->stts_count = cnt;
                         for (i = 0u; i < cnt; i++) {
@@ -267,14 +286,15 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
             }
         } else if (bcc == FOURCC('s', 't', 's', 'c') && pay_len >= 8u) {
             uint8_t h8[8];
-            if (file_read_at(fp, pay_off, h8, 8u) == 0) {
+            if (input_read_at(m, pay_off, h8, 8u) == 0) {
                 uint32_t cnt = rd_be32(h8 + 4u);
                 if (cnt > 0u && (uint64_t)cnt * 12u + 8u <= pay_len) {
                     uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 12u);
                     free(t->stsc);
                     t->stsc_count = 0u;
                     t->stsc = (dcv_mp4_stsc_entry_t *)malloc((size_t)cnt * sizeof(dcv_mp4_stsc_entry_t));
-                    if (raw && t->stsc && file_read_at(fp, pay_off + 8u, raw, (size_t)cnt * 12u) == 0) {
+                    if (raw && t->stsc &&
+                        input_read_at(m, pay_off + 8u, raw, (size_t)cnt * 12u) == 0) {
                         uint32_t i;
                         t->stsc_count = cnt;
                         for (i = 0u; i < cnt; i++) {
@@ -288,7 +308,7 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
             }
         } else if (bcc == FOURCC('s', 't', 's', 'z') && pay_len >= 12u) {
             uint8_t h12[12];
-            if (file_read_at(fp, pay_off, h12, 12u) == 0) {
+            if (input_read_at(m, pay_off, h12, 12u) == 0) {
                 const uint32_t csz = rd_be32(h12 + 4u);
                 const uint32_t cnt = rd_be32(h12 + 8u);
                 free(t->sample_sizes);
@@ -301,7 +321,7 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
                     uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 4u);
                     t->sample_sizes = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
                     if (raw && t->sample_sizes &&
-                        file_read_at(fp, pay_off + 12u, raw, (size_t)cnt * 4u) == 0) {
+                        input_read_at(m, pay_off + 12u, raw, (size_t)cnt * 4u) == 0) {
                         uint32_t i;
                         t->sample_count = cnt;
                         for (i = 0u; i < cnt; i++) {
@@ -318,7 +338,7 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
                    pay_len >= 8u) {
             uint8_t h8[8];
             const size_t esz = (bcc == FOURCC('c', 'o', '6', '4')) ? 8u : 4u;
-            if (file_read_at(fp, pay_off, h8, 8u) == 0) {
+            if (input_read_at(m, pay_off, h8, 8u) == 0) {
                 uint32_t cnt = rd_be32(h8 + 4u);
                 if (cnt > 0u && (uint64_t)cnt * esz + 8u <= pay_len) {
                     uint8_t *raw = (uint8_t *)malloc((size_t)cnt * esz);
@@ -326,7 +346,7 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
                     t->chunk_count = 0u;
                     t->chunk_offsets = (uint64_t *)malloc((size_t)cnt * sizeof(uint64_t));
                     if (raw && t->chunk_offsets &&
-                        file_read_at(fp, pay_off + 8u, raw, (size_t)cnt * esz) == 0) {
+                        input_read_at(m, pay_off + 8u, raw, (size_t)cnt * esz) == 0) {
                         uint32_t i;
                         t->chunk_count = cnt;
                         for (i = 0u; i < cnt; i++) {
@@ -340,14 +360,15 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
             }
         } else if (bcc == FOURCC('s', 't', 's', 's') && pay_len >= 8u) {
             uint8_t h8[8];
-            if (file_read_at(fp, pay_off, h8, 8u) == 0) {
+            if (input_read_at(m, pay_off, h8, 8u) == 0) {
                 uint32_t cnt = rd_be32(h8 + 4u);
                 if (cnt > 0u && (uint64_t)cnt * 4u + 8u <= pay_len) {
                     uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 4u);
                     free(t->stss);
                     t->stss_count = 0u;
                     t->stss = (uint32_t *)malloc((size_t)cnt * sizeof(uint32_t));
-                    if (raw && t->stss && file_read_at(fp, pay_off + 8u, raw, (size_t)cnt * 4u) == 0) {
+                    if (raw && t->stss &&
+                        input_read_at(m, pay_off + 8u, raw, (size_t)cnt * 4u) == 0) {
                         uint32_t i;
                         t->stss_count = cnt;
                         for (i = 0u; i < cnt; i++) {
@@ -363,34 +384,34 @@ static int parse_stbl(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
     return 0;
 }
 
-static int parse_trak(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t) {
+static int parse_trak(dcv_mp4_t *m, uint64_t start, uint64_t end, dcv_mp4_track_t *t) {
     uint64_t pos = start;
-    while (pos + 8u <= end) {
+    while (pos <= end && end - pos >= 8u) {
         uint8_t hdr[16];
         uint64_t bsz, pay_off, pay_len;
         uint32_t bcc;
-        if (file_read_at(fp, pos, hdr, 8u) != 0) return -1;
+        if (input_read_at(m, pos, hdr, 8u) != 0) return -1;
         bsz = rd_be32(hdr);
         bcc = rd_be32(hdr + 4u);
         pay_off = pos + 8u;
-        if (bsz == 1u && pos + 16u <= end) {
-            if (file_read_at(fp, pos + 8u, hdr + 8u, 8u) != 0) return -1;
+        if (bsz == 1u && end - pos >= 16u) {
+            if (input_read_at(m, pos + 8u, hdr + 8u, 8u) != 0) return -1;
             bsz = rd_be64(hdr + 8u);
             pay_off = pos + 16u;
         } else if (bsz == 0u) {
             bsz = end - pos;
         }
-        if (bsz < (pay_off - pos) || pos + bsz > end) break;
+        if (bsz < (pay_off - pos) || bsz > end - pos) break;
         pay_len = pos + bsz - pay_off;
 
         if (bcc == FOURCC('m', 'd', 'i', 'a') || bcc == FOURCC('m', 'i', 'n', 'f')) {
-            parse_trak(fp, pay_off, pos + bsz, t);
+            parse_trak(m, pay_off, pos + bsz, t);
         } else if (bcc == FOURCC('s', 't', 'b', 'l')) {
-            parse_stbl(fp, pay_off, pos + bsz, t);
+            parse_stbl(m, pay_off, pos + bsz, t);
         } else if (bcc == FOURCC('m', 'd', 'h', 'd') && pay_len >= 24u) {
             uint8_t md[32];
             size_t rlen = (pay_len < 32u) ? (size_t)pay_len : 32u;
-            if (file_read_at(fp, pay_off, md, rlen) == 0) {
+            if (input_read_at(m, pay_off, md, rlen) == 0) {
                 if (md[0] == 1u && rlen >= 32u) {
                     t->timescale = rd_be32(md + 20u);
                     t->duration  = rd_be64(md + 24u);
@@ -407,37 +428,37 @@ static int parse_trak(FILE *fp, uint64_t start, uint64_t end, dcv_mp4_track_t *t
 
 static int parse_moov(dcv_mp4_t *m, uint64_t start, uint64_t end) {
     uint64_t pos = start;
-    while (pos + 8u <= end) {
+    while (pos <= end && end - pos >= 8u) {
         uint8_t hdr[16];
         uint64_t bsz, pay_off;
         uint32_t bcc;
-        if (file_read_at(m->fp, pos, hdr, 8u) != 0) return -1;
+        if (input_read_at(m, pos, hdr, 8u) != 0) return -1;
         bsz = rd_be32(hdr);
         bcc = rd_be32(hdr + 4u);
         pay_off = pos + 8u;
-        if (bsz == 1u && pos + 16u <= end) {
-            if (file_read_at(m->fp, pos + 8u, hdr + 8u, 8u) != 0) return -1;
+        if (bsz == 1u && end - pos >= 16u) {
+            if (input_read_at(m, pos + 8u, hdr + 8u, 8u) != 0) return -1;
             bsz = rd_be64(hdr + 8u);
             pay_off = pos + 16u;
         } else if (bsz == 0u) {
             bsz = end - pos;
         }
-        if (bsz < (pay_off - pos) || pos + bsz > end) break;
+        if (bsz < (pay_off - pos) || bsz > end - pos) break;
 
         if (bcc == FOURCC('t', 'r', 'a', 'k')) {
             dcv_mp4_track_t tmp;
             KSMA_ZERO_OBJECT(&tmp);
-            parse_trak(m->fp, pay_off, pos + bsz, &tmp);
+            parse_trak(m, pay_off, pos + bsz, &tmp);
             if (tmp.kind == DCV_MP4_STREAM_VIDEO && tmp.sample_count > 0u &&
                 tmp.chunk_count > 0u && !m->video.valid) {
                 tmp.valid = 1u;
                 track_reset_cursor(&tmp);
-                m->video = tmp;
+                shz_memcpy(&m->video, &tmp, sizeof(tmp));
             } else if (tmp.kind == DCV_MP4_STREAM_AUDIO && tmp.sample_count > 0u &&
                        tmp.chunk_count > 0u && !m->audio.valid) {
                 tmp.valid = 1u;
                 track_reset_cursor(&tmp);
-                m->audio = tmp;
+                shz_memcpy(&m->audio, &tmp, sizeof(tmp));
             } else {
                 track_free(&tmp);
             }
@@ -447,35 +468,25 @@ static int parse_moov(dcv_mp4_t *m, uint64_t start, uint64_t end) {
     return 0;
 }
 
-int dcv_mp4_open(dcv_mp4_t *m, const char *path) {
+static int open_input(dcv_mp4_t *m) {
     uint64_t pos = 0ull;
-    long sz;
-    if (!m || !path) return -1;
-    KSMA_ZERO_OBJECT(m);
-    m->fp = fopen(path, "rb");
-    if (!m->fp) return -1;
-    fseek(m->fp, 0, SEEK_END);
-    sz = ftell(m->fp);
-    fseek(m->fp, 0, SEEK_SET);
-    if (sz <= 16) { dcv_mp4_close(m); return -1; }
-    m->file_size = (uint64_t)sz;
 
-    while (pos + 8u <= m->file_size) {
+    while (pos <= m->file_size && m->file_size - pos >= 8u) {
         uint8_t hdr[16];
         uint64_t bsz, pay_off;
         uint32_t bcc;
-        if (file_read_at(m->fp, pos, hdr, 8u) != 0) break;
+        if (input_read_at(m, pos, hdr, 8u) != 0) break;
         bsz = rd_be32(hdr);
         bcc = rd_be32(hdr + 4u);
         pay_off = pos + 8u;
-        if (bsz == 1u && pos + 16u <= m->file_size) {
-            if (file_read_at(m->fp, pos + 8u, hdr + 8u, 8u) != 0) break;
+        if (bsz == 1u && m->file_size - pos >= 16u) {
+            if (input_read_at(m, pos + 8u, hdr + 8u, 8u) != 0) break;
             bsz = rd_be64(hdr + 8u);
             pay_off = pos + 16u;
         } else if (bsz == 0u) {
             bsz = m->file_size - pos;
         }
-        if (bsz < (pay_off - pos) || pos + bsz > m->file_size) break;
+        if (bsz < (pay_off - pos) || bsz > m->file_size - pos) break;
 
         if (bcc == FOURCC('m', 'o', 'o', 'v')) {
             parse_moov(m, pay_off, pos + bsz);
@@ -484,7 +495,7 @@ int dcv_mp4_open(dcv_mp4_t *m, const char *path) {
         pos += bsz;
     }
 
-    if (!m->video.valid) {
+    if (!m->video.valid || m->input_error) {
         dcv_mp4_close(m);
         return -1;
     }
@@ -507,6 +518,36 @@ int dcv_mp4_open(dcv_mp4_t *m, const char *path) {
     return 0;
 }
 
+int dcv_mp4_open_cb(dcv_mp4_t *m, dcv_mp4_read_at_fn read_at, void *ctx, uint64_t file_size) {
+    if (!m || !read_at || file_size <= 16u) return -1;
+    KSMA_ZERO_OBJECT(m);
+    m->read_at = read_at;
+    m->read_ctx = ctx;
+    m->file_size = file_size;
+    return open_input(m);
+}
+
+int dcv_mp4_open(dcv_mp4_t *m, const char *path) {
+    long size;
+    if (!m || !path) return -1;
+    KSMA_ZERO_OBJECT(m);
+    m->fp = fopen(path, "rb");
+    if (!m->fp) return -1;
+    if (fseek(m->fp, 0L, SEEK_END) != 0) {
+        dcv_mp4_close(m);
+        return -1;
+    }
+    size = ftell(m->fp);
+    if (size <= 16 || fseek(m->fp, 0L, SEEK_SET) != 0) {
+        dcv_mp4_close(m);
+        return -1;
+    }
+    m->read_at = file_read_cb;
+    m->read_ctx = m->fp;
+    m->file_size = (uint64_t)size;
+    return open_input(m);
+}
+
 void dcv_mp4_close(dcv_mp4_t *m) {
     if (!m) return;
     track_free(&m->video);
@@ -519,7 +560,7 @@ void dcv_mp4_close(dcv_mp4_t *m) {
 int dcv_mp4_read_next(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
     dcv_mp4_track_t *sel = NULL;
     uint32_t sz;
-    if (!m || !out || !m->fp) return -1;
+    if (!m || !out || !m->read_at) return -1;
 
     {
         const int v_ok = m->video.valid && (m->video.cur_sample < m->video.sample_count);
@@ -543,7 +584,7 @@ int dcv_mp4_read_next(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
     }
 
     dcv_codec_heartbeat();
-    if (sz > 0u && file_read_at(m->fp, sel->cur_byte_off, m->pkt_buf, sz) != 0) {
+    if (sz > 0u && input_read_at(m, sel->cur_byte_off, m->pkt_buf, sz) != 0) {
         return -1;
     }
     ksma_zero_bytes(m->pkt_buf + sz, 16u);
@@ -562,7 +603,7 @@ int dcv_mp4_read_next(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
 int dcv_mp4_read_video(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
     dcv_mp4_track_t *sel;
     uint32_t sz;
-    if (!m || !out || !m->fp) return -1;
+    if (!m || !out || !m->read_at) return -1;
     sel = &m->video;
     if (!sel->valid || sel->cur_sample >= sel->sample_count) return 0;
 
@@ -577,7 +618,7 @@ int dcv_mp4_read_video(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
     }
 
     dcv_codec_heartbeat();
-    if (sz > 0u && file_read_at(m->fp, sel->cur_byte_off, m->pkt_buf, sz) != 0) {
+    if (sz > 0u && input_read_at(m, sel->cur_byte_off, m->pkt_buf, sz) != 0) {
         return -1;
     }
     ksma_zero_bytes(m->pkt_buf + sz, 16u);
@@ -596,7 +637,7 @@ int dcv_mp4_read_video(dcv_mp4_t *m, dcv_mp4_packet_t *out) {
 int dcv_mp4_read_audio(dcv_mp4_t *m, uint8_t *dst, size_t dst_cap, dcv_mp4_packet_t *out) {
     dcv_mp4_track_t *sel;
     uint32_t sz;
-    if (!m || !dst || !out || !m->fp) return -1;
+    if (!m || !dst || !out || !m->read_at) return -1;
     sel = &m->audio;
     if (!sel->valid || sel->cur_sample >= sel->sample_count) return 0;
 
@@ -606,7 +647,7 @@ int dcv_mp4_read_audio(dcv_mp4_t *m, uint8_t *dst, size_t dst_cap, dcv_mp4_packe
         track_advance(sel);
         return -1;
     }
-    if (sz > 0u && file_read_at(m->fp, sel->cur_byte_off, dst, sz) != 0) {
+    if (sz > 0u && input_read_at(m, sel->cur_byte_off, dst, sz) != 0) {
         return -1;
     }
 
